@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-type Account = { id: number; email: string; name: string };
+type Account = { id: number; email: string; name: string; signature: string };
 type Row = { id: number; account_id: number; subject: string; from_name: string; from_addr: string; date: number; seen: boolean; flagged: boolean; snippet: string; fresh: boolean; important: boolean; count: number };
 type Full = { id: number; account_id: number; message_id: string; cc_addrs: string; reply_to: string; attachments: string; subject: string; from_name: string; from_addr: string; to_addrs: string; date: number; list_unsub: string; body_text: string | null; body_html: string | null };
 type Job = { id: number; label: string; total: number; pending: number; failed: number };
@@ -49,8 +49,11 @@ let frameToken = ""; // identifies our relay script in the current message frame
 // Senders you have approved remote images for. ponytail: localStorage; move to the database if it should follow you across machines.
 const imagesOk = new Set<string>(JSON.parse(localStorage.getItem("imageSenders") ?? "[]"));
 let query = "";
-let view: "inbox" | "new" | "notify" | "news" = "inbox";
-let filed: [number, number] = [0, 0]; // conversations waiting in Notifications, Reference
+// Every conversation is in exactly one view, by its sender: important, inbox (accepted senders), notifications,
+// reference, or new senders (quarantined until you decide).
+type View = "important" | "inbox" | "notify" | "news" | "new";
+let view: View = "inbox";
+let waiting: Partial<Record<View, number>> = {}; // conversations in each view
 const statuses = new Map<number, string>();
 let jobs: Job[] = [];
 
@@ -59,7 +62,7 @@ let jobs: Job[] = [];
 async function reload() {
   const keep = rows[cursor]?.id;
   rows = query ? await invoke<Row[]>("search", { query }) : await invoke<Row[]>("inbox", { account, view });
-  filed = await invoke<[number, number]>("counts", { account });
+  waiting = await invoke<Partial<Record<View, number>>>("counts", { account });
   renderViews();
   const at = rows.findIndex((r) => r.id === keep);
   cursor = Math.max(0, Math.min(at >= 0 ? at : cursor, rows.length - 1));
@@ -110,7 +113,12 @@ async function screen(verdict: "allow" | "notify" | "news" | "important" | "bloc
   if (!r) return;
   try {
     const who = await invoke<string>("screen", { id: r.id, verdict });
-    toast(verdict === "allow" ? `Accepted ${who}` : verdict === "notify" ? `${who} now goes to Notifications (G N)  ·  A to undo` : verdict === "news" ? `${who} now goes to Reference (G L)  ·  A to undo` : verdict === "important" ? `${who} is important: their unread mail is listed first  ·  A to undo` : `${verdict === "block_spam" ? "Blocked and reported" : "Blocked"} ${who}  ·  Z to undo`);
+    // Filing a sender also finishes the conversation in front of you: sorted, read, archived, in one key.
+    const filed = { notify: "notifications", news: "reference", important: "important" }[verdict as string];
+    if (filed) await act("done", [r.id], true);
+    toast(filed ? `${who} → ${filed}, done  ·  z brings it back, a moves the sender to the inbox`
+      : verdict === "allow" ? `accepted ${who}`
+      : `${verdict === "block_spam" ? "blocked and reported" : "blocked"} ${who}  ·  z to undo`);
   } catch (err) {
     toast(String(err));
   }
@@ -145,17 +153,17 @@ function render(scrolling = false) {
   const viewing = !open && setup.hidden;
   list.hidden = !viewing;
   empty.hidden = !viewing || rows.length > 0;
-  const nothing = query ? "no results" : view === "new" ? "no new senders" : view === "notify" ? "no notifications" : view === "news" ? "no reference mail" : accounts.length ? "inbox zero" : "";
+  const nothing = query ? "no results" : !accounts.length ? "" : { important: "nothing important waiting", inbox: "inbox zero", notify: "no notifications", news: "no reference mail", new: "no new senders" }[view];
   if (empty.dataset.text !== nothing) {
     empty.dataset.text = nothing;
     empty.replaceChildren(...(nothing === "inbox zero" ? [logo()] : []), nothing);
   }
   const where = !compose.hidden ? "compose" : query ? "search" : view;
   document.body.dataset.view = where;
-  $("mode").textContent = { inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", search: "search", compose: sending ? "sending…" : "compose" }[where];
+  $("mode").textContent = { important: "important", inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", search: "search", compose: sending ? "sending…" : "compose" }[where];
   const keys = !compose.hidden ? "⌘↵ send|⌘⇧a attach|esc discard" : (view === "new" ? "a accept|p important|n notification|l reference|b block|! block+spam"
     : view === "inbox" ? "e done|b block|n notification|l reference|p important"
-    : "a back to inbox|e done") + "|c compose|r reply|⌘k commands";
+    : "e done|a move sender to inbox") + "|c compose|r reply|⌘k commands";
   $("hint").replaceChildren(...keys.split("|").flatMap((k) => [el("kbd", "", k.split(" ")[0]), k.slice(k.indexOf(" ") + 1)]));
   spacer.style.height = `${rows.length * ROW}px`;
   const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5);
@@ -289,13 +297,13 @@ function renderTabs() {
 
 // Where you are: one tab per view, with what is waiting in the filed ones.
 function renderViews() {
-  const tabs: [typeof view, string, string][] = [
+  const tabs: [View, string, string][] = [
+    ["important", "important", "g p"],
     ["inbox", "inbox", "g i"],
     ["notify", "notifications", "g n"],
     ["news", "reference", "g l"],
     ["new", "new senders", "g s"],
   ];
-  const waiting: Partial<Record<typeof view, number>> = { notify: filed[0], news: filed[1] };
   $("views").replaceChildren(
     ...(accounts.length ? tabs : []).map(([id, label, keys]) => {
       const b = el("button", "", label);
@@ -400,7 +408,9 @@ function openCompose(d: { from?: number; to?: string; cc?: string; subject?: str
   field("cc").value = d.cc ?? "";
   field("bcc").value = "";
   field("subject").value = d.subject ?? "";
-  field("body").value = d.body ?? "";
+  // The signature goes under what you are about to type, above any quoted mail.
+  const sig = signatureBlock(Number(field("from").value));
+  field("body").value = (sig ? `\n\n${sig}` : "") + (d.body ?? "");
   replyTo = d.reply ?? null;
   draftFiles = [];
   renderFiles();
@@ -412,6 +422,42 @@ function openCompose(d: { from?: number; to?: string; cc?: string; subject?: str
   start.focus();
   start.setSelectionRange(0, 0);
 }
+
+// "-- " on its own line is the long-standing marker mail programs use to recognise (and fold away) a signature.
+function signatureBlock(accountId: number) {
+  const text = accounts.find((a) => a.id === accountId)?.signature ?? "";
+  return text ? `-- \n${text}` : "";
+}
+// Switching the sending account swaps its signature, if the old one is still in the draft untouched.
+let composeFrom = 0;
+compose.addEventListener("focusin", () => { composeFrom = Number(field("from").value); });
+compose.addEventListener("change", (e) => {
+  if ((e.target as HTMLElement).getAttribute("name") !== "from") return;
+  const before = signatureBlock(composeFrom), after = signatureBlock(Number(field("from").value));
+  if (before && field("body").value.includes(before)) field("body").value = field("body").value.replace(before, after);
+  composeFrom = Number(field("from").value);
+});
+
+const sigDialog = $<HTMLDialogElement>("sig");
+const sigAccount = sigDialog.querySelector("select")!, sigText = sigDialog.querySelector("textarea")!;
+function editSignature() {
+  if (!accounts.length) return;
+  sigAccount.replaceChildren(...accounts.map((a) => { const o = el("option", "", a.email) as HTMLOptionElement; o.value = String(a.id); return o; }));
+  sigAccount.value = String(account ?? accounts[0].id);
+  $("sig-for").hidden = accounts.length < 2;
+  sigText.value = accounts.find((a) => String(a.id) === sigAccount.value)?.signature ?? "";
+  sigDialog.showModal();
+  sigText.focus();
+}
+sigAccount.addEventListener("change", () => { sigText.value = accounts.find((a) => String(a.id) === sigAccount.value)?.signature ?? ""; });
+sigDialog.addEventListener("keydown", async (e) => {
+  if (!((e.metaKey || e.ctrlKey) && e.key === "Enter")) return;
+  e.preventDefault();
+  await invoke("set_signature", { account: Number(sigAccount.value), text: sigText.value });
+  accounts = await invoke<Account[]>("accounts");
+  sigDialog.close();
+  toast(sigText.value.trim() ? "signature saved" : "signature removed");
+});
 
 function closeCompose() {
   compose.hidden = true;
@@ -481,17 +527,29 @@ function renderFiles() {
   );
 }
 
-picker.addEventListener("change", async () => {
-  for (const f of [...(picker.files ?? [])]) {
+async function attach(files: File[]) {
+  for (const f of files) {
     if (draftFiles.reduce((n, x) => n + x.bytes, f.size) > MAX_ATTACH) { toast(`${f.name} would take the message over 25 MB`); continue; }
     const buf = new Uint8Array(await f.arrayBuffer());
     let bin = "";
     for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     draftFiles.push({ name: f.name, bytes: f.size, data: btoa(bin) });
   }
-  picker.value = "";
   renderFiles();
   field("body").focus();
+}
+picker.addEventListener("change", async () => { await attach([...(picker.files ?? [])]); picker.value = ""; });
+
+// Drop files anywhere on the window: onto a draft they attach to it, otherwise they start a new one.
+const hasFiles = (e: DragEvent) => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+window.addEventListener("dragover", (e) => { if (hasFiles(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
+window.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
+window.addEventListener("drop", (e) => {
+  document.body.classList.remove("dropping");
+  if (!hasFiles(e)) return;
+  e.preventDefault(); // otherwise the web view would navigate to the dropped file
+  if (compose.hidden) openCompose();
+  if (!compose.hidden) void attach([...e.dataTransfer!.files]);
 });
 
 // Recipient autocomplete from everyone you have exchanged mail with.
@@ -605,6 +663,7 @@ const commands: Command[] = [
   { name: "Mark sender as reference (newsletters, reading)", keys: "l", run: () => void screen("news") },
   { name: "Block sender", keys: "b", run: () => void screen("block") },
   { name: "Block sender's whole domain", keys: "", run: () => void screen("block_domain") },
+  { name: "Go to important", keys: "g p", run: () => goView("important") },
   { name: "Go to inbox", keys: "g i", run: () => goView("inbox") },
   { name: "Go to notifications", keys: "g n", run: () => goView("notify") },
   { name: "Go to reference", keys: "g l", run: () => goView("news") },
@@ -613,13 +672,14 @@ const commands: Command[] = [
   { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
   { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
   { name: "Add account", keys: "", run: showSetup },
+  { name: "Edit signature", keys: "", run: editSignature },
   { name: "Dismiss failed actions", keys: "", run: async () => { for (const j of jobs) if (j.failed && j.pending === 0) await invoke("clear_job", { id: j.id }); } },
   { name: "Command palette", keys: "⌘k", run: openPalette },
   ...Array.from({ length: 10 }, (_, i) => ({ name: i ? `Switch to account ${i}` : "All accounts", keys: `⌘${i}`, run: () => switchAccount(i) })),
 ];
 const byKeys = new Map(commands.filter((c) => c.keys).map((c) => [c.keys, c]));
 
-function goView(to: typeof view) {
+function goView(to: View) {
   view = to;
   renderViews();
   clearSearch();
@@ -640,7 +700,7 @@ function back() {
 let chord = "";
 let chordTimer = 0;
 function onKey(e: KeyboardEvent) {
-  if (palette.open) return;
+  if (palette.open || sigDialog.open) return;
   if (!compose.hidden) return composeKey(e);
   const typing = e.target instanceof HTMLInputElement;
   if (e.key === "Escape") {
@@ -715,6 +775,8 @@ async function start() {
   accounts = await invoke<Account[]>("accounts");
   renderTabs();
   if (!accounts.length) return showSetup();
+  // Open on what matters: important mail if any is waiting, otherwise the inbox.
+  if ((await invoke<Partial<Record<View, number>>>("counts", { account })).important) view = "important";
   await reload();
 }
 

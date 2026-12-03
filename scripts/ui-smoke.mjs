@@ -18,12 +18,13 @@ await page.addInitScript(() => {
     unregisterCallback: () => {},
     invoke: async (cmd, args) => {
       window.calls.push([cmd, args]);
-      if (cmd === "accounts") return [{ id: 1, email: "a@x.com", name: "A" }, { id: 2, email: "b@y.com", name: "B" }];
+      if (cmd === "set_signature") { window.signature = args.text; return null; }
+      if (cmd === "accounts") return [{ id: 1, email: "a@x.com", name: "A", signature: window.signature ?? "" }, { id: 2, email: "b@y.com", name: "B", signature: "" }];
       if (cmd === "inbox") return rows;
       if (cmd === "search") return rows.filter((r) => r.subject.includes(args.query)).slice(0, 200);
-      if (cmd === "jobs") return []; if (cmd === "counts") return [0, 0]; if (cmd === "screen") return "x@y.z";
+      if (cmd === "jobs") return []; if (cmd === "counts") return { inbox: rows.length, new: 2 }; if (cmd === "screen") return "x@y.z";
       if (cmd === "message") { const r = rows.find((x) => x.id === args.id); return { ...r, to_addrs: "a@x.com, team@work.com", cc_addrs: "boss@work.com, b@y.com", reply_to: "", message_id: "m" + r.id, attachments: r.id === 6 ? '[["deck.pdf",2048]]' : "", list_unsub: "", body_text: "hi", body_html: '<p id="b">Hello <a href="https://example.com/x">link</a><img src="https://t.co/p.gif"><script>parent.hacked=1</' + 'script></p>' }; }
-      if (cmd === "act") { if (["archive", "trash", "spam"].includes(args.action)) rows = rows.filter((r) => !args.ids.includes(r.id)); setTimeout(() => window.dispatchEvent(new Event("mock-changed"))); return null; }
+      if (cmd === "act") { if (["archive", "done", "trash", "spam"].includes(args.action)) rows = rows.filter((r) => !args.ids.includes(r.id)); setTimeout(() => window.dispatchEvent(new Event("mock-changed"))); return null; }
       if (cmd === "undo") return "Archived";
       if (cmd === "contacts") return args.query.toLowerCase().startsWith("an") ? [["Ana Torres", "ana@friend.org"], ["", "andy@work.com"]] : [];
       if (cmd === "plugin:event|listen") { if (args.event === "changed") window.addEventListener("mock-changed", () => cbs[args.handler]({ event: "changed", payload: null, id: 1 })); return 1; }
@@ -44,6 +45,7 @@ const step = (name) => console.log("ok:", name);
 assert.ok((await page.$$(".row")).length < 60);
 assert.equal(await cursorText(), "Subject 1");
 assert.equal(await page.$$eval("#tabs button", (b) => b.length), 3);
+assert.deepEqual(await page.$$eval("#views button", (b) => b.map((x) => x.dataset.view + ":" + x.getAttribute("aria-current"))), ["important:false", "inbox:true", "notify:false", "news:false", "new:false"]);
 step("list renders virtualized, with account tabs");
 
 await page.keyboard.press("j"); await page.keyboard.press("j"); await page.keyboard.press("k");
@@ -109,6 +111,50 @@ assert.equal(await page.inputValue('[name="host"]'), "imap.gmail.com");
 await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
 await page.waitForSelector("#list:not([hidden])");
 step("palette runs commands; add-account form guesses the server");
+
+// Filing a sender (n / l / p) also marks the conversation in front of you done.
+await page.keyboard.press("g"); await page.keyboard.press("g");
+await page.waitForSelector(".row.cursor .subject");
+const filedRow = await cursorText();
+await page.keyboard.press("n");
+await page.waitForFunction((t) => document.querySelector(".row.cursor .subject")?.textContent !== t, filedRow);
+const lastScreen = await page.evaluate(() => window.calls.filter((c) => c[0] === "screen").at(-1)[1]);
+assert.equal(lastScreen.verdict, "notify");
+assert.deepEqual((await acts()).at(-1), ["done", [lastScreen.id]]);
+step("n files the sender and marks the conversation done");
+
+// Signature: set from the palette, then it is in new drafts under the cursor and above the quote in replies.
+await page.keyboard.press("Meta+k"); await page.keyboard.type("signature"); await page.keyboard.press("Enter");
+await page.waitForSelector("#sig[open]");
+await page.keyboard.type("Arturo\nZero Mail");
+await page.keyboard.press("Meta+Enter");
+await page.waitForSelector("#sig", { state: "hidden" });
+assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c[0] === "set_signature").at(-1)[1]), { account: 1, text: "Arturo\nZero Mail" });
+await page.keyboard.press("c");
+await page.waitForSelector("#compose:not([hidden])");
+assert.equal(await page.inputValue('[name="body"]'), "\n\n-- \nArturo\nZero Mail");
+await page.keyboard.press("Escape");
+await page.waitForSelector("#compose", { state: "hidden" });
+await page.evaluate(() => { window.signature = ""; });
+await page.keyboard.press("Meta+k"); await page.keyboard.type("signature"); await page.keyboard.press("Enter");
+await page.waitForSelector("#sig[open]");
+await page.keyboard.press("Meta+a"); await page.keyboard.press("Backspace"); await page.keyboard.press("Meta+Enter");
+await page.waitForSelector("#sig", { state: "hidden" });
+step("signature: saved from the palette, added to new drafts, removable");
+
+// Dropping a file on the window starts a draft with it attached; cmd+enter sends it along.
+const drop = await page.evaluateHandle(() => { const dt = new DataTransfer(); dt.items.add(new File(["hello"], "notes.txt", { type: "text/plain" })); return dt; });
+await page.dispatchEvent("main", "dragover", { dataTransfer: drop });
+await page.waitForSelector("body.dropping");
+await page.dispatchEvent("main", "drop", { dataTransfer: drop });
+await page.waitForSelector("#c-files button");
+assert.match(await page.textContent("#c-files"), /notes\.txt 5 B/);
+assert.equal(await page.evaluate(() => document.body.classList.contains("dropping")), false);
+await page.click('[name="to"]'); await page.keyboard.type("x@y.z");
+await page.keyboard.press("Meta+Enter");
+await page.waitForSelector("#compose", { state: "hidden" });
+assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").at(-1)[1].files), [{ name: "notes.txt", data: "aGVsbG8=" }]);
+step("drag and drop: a dropped file starts a draft and is sent as an attachment");
 
 // Compose: autocomplete a recipient, type, send. Keys typed in a draft are text, never commands.
 await page.keyboard.press("c");

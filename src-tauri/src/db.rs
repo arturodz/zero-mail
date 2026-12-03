@@ -10,7 +10,7 @@ PRAGMA journal_size_limit=16777216; -- hand a big write-ahead log back to the di
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS accounts(
   id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL DEFAULT '',
-  host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL);
+  host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL, signature TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS folders(
   id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   name TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',   -- inbox|archive|trash|spam|sent|''
@@ -62,6 +62,8 @@ pub struct Account {
     pub host: String,
     pub port: u16,
     pub username: String,
+    /// Appended to new drafts from this account.
+    pub signature: String,
 }
 
 #[derive(Serialize)]
@@ -160,9 +162,9 @@ pub fn open(path: &str) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch(SCHEMA)?;
     // Databases created before a column existed get it added.
-    for col in ["cc_addrs", "reply_to", "attachments"] {
-        if c.query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name=?", [col], |r| r.get::<_, i64>(0))? == 0 {
-            c.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
+    for (table, col) in [("messages", "cc_addrs"), ("messages", "reply_to"), ("messages", "attachments"), ("accounts", "signature")] {
+        if c.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", [table, col], |r| r.get::<_, i64>(0))? == 0 {
+            c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
         }
     }
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -203,10 +205,10 @@ pub fn open_reader(path: &str) -> Result<Connection> {
 }
 
 pub fn accounts(c: &Connection) -> Result<Vec<Account>> {
-    let mut s = c.prepare("SELECT id,email,name,host,port,username FROM accounts ORDER BY id")?;
+    let mut s = c.prepare("SELECT id,email,name,host,port,username,signature FROM accounts ORDER BY id")?;
     let r = s
         .query_map([], |r| {
-            Ok(Account { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, host: r.get(3)?, port: r.get(4)?, username: r.get(5)? })
+            Ok(Account { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, host: r.get(3)?, port: r.get(4)?, username: r.get(5)?, signature: r.get(6)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(r)
@@ -219,6 +221,11 @@ pub fn add_account(c: &Connection, email: &str, name: &str, host: &str, port: u1
         params![email, name, host, port, username],
     )?;
     Ok(accounts(c)?.into_iter().find(|a| a.email == email).unwrap())
+}
+
+pub fn set_signature(c: &Connection, account: i64, text: &str) -> Result<()> {
+    c.execute("UPDATE accounts SET signature=? WHERE id=?", params![text.trim_end(), account])?;
+    Ok(())
 }
 
 /// Upsert a folder; returns (id, uidvalidity, uid_high, uid_low).
@@ -341,12 +348,8 @@ pub fn missing_bodies(c: &Connection, folder_id: i64, max_size: u32, limit: u32)
     Ok(r)
 }
 
-/// True for a message whose sender (or sender's domain) has a verdict.
-const SCREENED: &str = "EXISTS(SELECT 1 FROM senders s WHERE s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@')))";
-/// True for mail from a sender filed as a notification or newsletter: kept out of the main inbox, shown in its own view.
-const FILED: &str = "EXISTS(SELECT 1 FROM senders s WHERE s.verdict IN ('notify','news') AND (s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@'))))";
-/// True for mail from a sender marked important: listed first in the inbox while unread.
-const IMPORTANT: &str = "EXISTS(SELECT 1 FROM senders s WHERE s.verdict='important' AND (s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@'))))";
+/// A message's sender verdict: the address's own if it has one, else its domain's, else NULL (never screened).
+const VERDICT: &str = "COALESCE((SELECT verdict FROM senders WHERE addr=m.from_addr), (SELECT verdict FROM senders WHERE addr=substr(m.from_addr, instr(m.from_addr,'@'))))";
 const ROW: &str = "m.id, m.account_id, m.thread_key, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged, m.snippet";
 
 fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
@@ -368,17 +371,18 @@ fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
 }
 
 // ponytail: returns the whole view; fine at inbox-zero sizes. Page it if a view routinely holds 10k+ conversations.
-/// Inbox, one row per thread (its newest message). `account` None = unified inbox.
-/// `view`: "inbox" (everything not filed elsewhere), "new" (senders not screened yet), or a filed category: "notify", "news".
+/// One view of the inbox, one row per thread (its newest message). `account` None = all accounts.
+/// Every message is in exactly one view, decided by its sender's verdict:
+/// "important", "inbox" (accepted senders: the catch-all), "notify", "news" (reference), "new" (never screened:
+/// quarantined until you decide). "all" ignores verdicts.
 pub fn inbox(c: &Connection, account: Option<i64>, view: &str) -> Result<Vec<Row>> {
     // With exactly one MIN/MAX aggregate, SQLite takes the bare columns from that row: the thread's newest message.
     let sql = format!(
-        "SELECT {ROW}, NOT {SCREENED}, {IMPORTANT}, COUNT(*), MAX(m.date), SUM(m.seen)=COUNT(*)
+        "SELECT {ROW}, {VERDICT} IS NULL, IFNULL({VERDICT}='important',0), COUNT(*), MAX(m.date), SUM(m.seen)=COUNT(*)
          FROM folders f CROSS JOIN messages m ON m.folder_id=f.id -- CROSS JOIN pins the order: inbox rows only, never a scan of all mail
          WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)
-           AND ((?2='inbox' AND NOT {FILED}) OR (?2='new' AND NOT {SCREENED})
-             OR (?2 IN ('notify','news') AND EXISTS(SELECT 1 FROM senders s WHERE s.verdict=?2 AND (s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@'))))))
-         GROUP BY m.account_id, m.thread_key ORDER BY ({IMPORTANT}) AND SUM(m.seen)<COUNT(*) DESC, MAX(m.date) DESC, m.id DESC" // unread from important senders first, then newest
+           AND CASE ?2 WHEN 'all' THEN 1 WHEN 'new' THEN {VERDICT} IS NULL WHEN 'inbox' THEN IFNULL({VERDICT}='allow',0) ELSE IFNULL({VERDICT}=?2,0) END
+         GROUP BY m.account_id, m.thread_key ORDER BY MAX(m.date) DESC, m.id DESC"
     );
     let mut s = c.prepare(&sql)?;
     let r = s
@@ -403,17 +407,15 @@ pub fn fingerprint(c: &Connection, account: i64) -> Result<String> {
     )?)
 }
 
-/// Conversations waiting in each filed view: (notifications, newsletters).
-pub fn filed_counts(c: &Connection, account: Option<i64>) -> Result<(i64, i64)> {
-    Ok(c.query_row(
-        "SELECT COUNT(DISTINCT CASE WHEN s.verdict='notify' THEN m.account_id||'/'||m.thread_key END),
-                COUNT(DISTINCT CASE WHEN s.verdict='news' THEN m.account_id||'/'||m.thread_key END)
-         FROM senders s JOIN messages m ON (s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@')))
-         JOIN folders f ON f.id=m.folder_id
-         WHERE s.verdict IN ('notify','news') AND f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)",
-        [account],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?)
+/// Conversations waiting in each view, keyed by view name (views with nothing are absent).
+pub fn view_counts(c: &Connection, account: Option<i64>) -> Result<std::collections::HashMap<String, i64>> {
+    let sql = format!(
+        "SELECT CASE IFNULL({VERDICT},'new') WHEN 'allow' THEN 'inbox' ELSE IFNULL({VERDICT},'new') END, COUNT(DISTINCT m.account_id||'/'||m.thread_key)
+         FROM folders f CROSS JOIN messages m ON m.folder_id=f.id
+         WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1) GROUP BY 1"
+    );
+    let r = c.prepare(&sql)?.query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    Ok(r)
 }
 
 /// Turn free text into a safe FTS5 prefix query: every word quoted, last word prefix-matched.
@@ -718,7 +720,7 @@ mod tests {
     #[test]
     fn inbox_groups_threads_newest_first() {
         let c = db();
-        let rows = inbox(&c, None, "inbox").unwrap();
+        let rows = inbox(&c, None, "all").unwrap();
         assert_eq!(rows.iter().map(|r| (r.subject.as_str(), r.count)).collect::<Vec<_>>(), [("Re: Quick question", 2), ("Invoice", 1)]);
     }
 
@@ -733,13 +735,13 @@ mod tests {
     #[test]
     fn archive_hides_then_undo_restores_then_finish_deletes() {
         let mut c = db();
-        let first = inbox(&c, None, "inbox").unwrap()[0].id;
+        let first = inbox(&c, None, "all").unwrap()[0].id;
         let ids = expand_threads(&c, &[first]).unwrap();
         assert_eq!(ids.len(), 2);
         enqueue(&mut c, "Archived", &ids, "archive", 60).unwrap();
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 1);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 1);
         assert_eq!(undo(&mut c).unwrap().as_deref(), Some("Archived"));
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 2);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 2);
         assert_eq!(undo(&mut c).unwrap(), None);
 
         enqueue(&mut c, "Archived", &ids, "archive", 0).unwrap();
@@ -754,16 +756,16 @@ mod tests {
     #[test]
     fn failed_move_comes_back_and_reconcile_drops_remote_deletes() {
         let mut c = db();
-        let id = inbox(&c, None, "inbox").unwrap()[1].id;
+        let id = inbox(&c, None, "all").unwrap()[1].id;
         enqueue(&mut c, "Trashed", &[id], "trash", 0).unwrap();
         let (ops, _) = due_ops(&c, 1, 100).unwrap();
         finish_ops(&mut c, &ops, Some("NO")).unwrap();
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 2);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 2);
         assert_eq!(jobs(&c).unwrap()[0].failed, 1);
 
         let inbox_id: i64 = c.query_row("SELECT id FROM folders WHERE role='inbox'", [], |r| r.get(0)).unwrap();
         reconcile(&mut c, inbox_id, &[(2, true, false)]).unwrap();
-        let rows = inbox(&c, None, "inbox").unwrap();
+        let rows = inbox(&c, None, "all").unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].seen);
     }
@@ -771,15 +773,15 @@ mod tests {
     #[test]
     fn block_sweeps_inbox_catches_new_mail_and_undo_lifts_it() {
         let mut c = db();
-        assert!(inbox(&c, None, "new").unwrap().iter().all(|r| r.fresh));
-        let id = inbox(&c, None, "inbox").unwrap()[0].id;
+        assert!(inbox(&c, None, "new").unwrap().iter().all(|r| r.fresh) && inbox(&c, None, "inbox").unwrap().is_empty());
+        let id = inbox(&c, None, "all").unwrap()[0].id;
         let key = sender_key(&c, id, false).unwrap();
         assert_eq!(key, "bot@cold.io");
 
         block(&mut c, &key, false).unwrap();
-        assert!(inbox(&c, None, "inbox").unwrap().is_empty());
+        assert!(inbox(&c, None, "all").unwrap().is_empty());
         assert!(undo(&mut c).unwrap().unwrap().contains("bot@cold.io"));
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 2);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 2);
         assert_eq!(apply_blocks(&mut c, 1).unwrap(), 0); // the block itself is gone, not just the sweep
 
         // Whole-domain block also catches a different address that arrives later.
@@ -788,14 +790,14 @@ mod tests {
         let later = Header { uid: 9, from_addr: "other@cold.io".into(), thread_key: "t9".into(), message_id: "m9".into(), ..Default::default() };
         insert_headers(&mut c, 1, 1, "me@x.com", &[later]).unwrap();
         assert_eq!(apply_blocks(&mut c, 1).unwrap(), 1);
-        assert!(inbox(&c, None, "inbox").unwrap().is_empty());
+        assert!(inbox(&c, None, "all").unwrap().is_empty());
         assert_eq!(due_ops(&c, 1, 100).unwrap().0.iter().filter(|o| o.action == "trash").count(), 1);
 
         // Block-and-report files the sender's mail as spam instead.
         let pest = Header { uid: 10, from_addr: "x@pest.io".into(), thread_key: "t10".into(), message_id: "m10".into(), ..Default::default() };
         insert_headers(&mut c, 1, 1, "me@x.com", &[pest]).unwrap();
         block(&mut c, "x@pest.io", true).unwrap();
-        assert!(inbox(&c, None, "inbox").unwrap().is_empty());
+        assert!(inbox(&c, None, "all").unwrap().is_empty());
         assert_eq!(c.query_row("SELECT action FROM ops WHERE uid=10", [], |r| r.get::<_, String>(0)).unwrap(), "spam");
     }
 
@@ -810,26 +812,23 @@ mod tests {
         let new: Vec<_> = inbox(&c, None, "new").unwrap().into_iter().map(|r| r.from_addr).collect();
         assert_eq!(new, ["bot@cold.io", "bot@cold.io"]);
 
-        // Notifications leave the main inbox for their own view, and accepting the sender brings them back.
+        // Every conversation sits in exactly one view, chosen by its sender's verdict.
+        let views = |c: &Connection| ["important", "inbox", "notify", "news", "new"].map(|v| inbox(c, None, v).unwrap().len());
+        assert_eq!(views(&c), [0, 2, 0, 0, 2]); // ana (accepted) + luis (written to) in the inbox; the bot quarantined
         set_verdict(&c, "bot@cold.io", "notify").unwrap();
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 2);
-        assert_eq!(inbox(&c, None, "notify").unwrap().len(), 2);
-        assert!(inbox(&c, None, "new").unwrap().is_empty());
-        assert_eq!(filed_counts(&c, None).unwrap(), (2, 0));
+        assert_eq!(views(&c), [0, 2, 2, 0, 0]);
         set_verdict(&c, "bot@cold.io", "news").unwrap();
-        assert_eq!((inbox(&c, None, "news").unwrap().len(), inbox(&c, None, "notify").unwrap().len(), inbox(&c, None, "inbox").unwrap().len()), (2, 0, 2));
-        assert_eq!(filed_counts(&c, None).unwrap(), (0, 2));
+        assert_eq!(views(&c), [0, 2, 0, 2, 0]);
+        set_verdict(&c, "ana@friend.org", "important").unwrap();
+        assert_eq!(views(&c), [1, 1, 0, 2, 0]);
+        assert!(inbox(&c, None, "important").unwrap()[0].important);
+        let counts = view_counts(&c, None).unwrap();
+        assert_eq!((counts["important"], counts["inbox"], counts["news"], counts.get("new")), (1, 1, 2, None));
+        // An address's own verdict beats its domain's.
+        set_verdict(&c, "@cold.io", "notify").unwrap();
+        assert_eq!(views(&c), [1, 1, 0, 2, 0]);
         set_verdict(&c, "bot@cold.io", "allow").unwrap();
-        assert_eq!(inbox(&c, None, "inbox").unwrap().len(), 4);
-
-        // Unread mail from important senders is listed first even when it is older; once read it falls back in line.
-        set_verdict(&c, "bot@cold.io", "important").unwrap();
-        let rows = inbox(&c, None, "inbox").unwrap();
-        assert_eq!(rows.iter().map(|r| r.important).collect::<Vec<_>>(), [true, true, false, false]);
-        assert_eq!(rows[0].from_addr, "bot@cold.io");
-        c.execute("UPDATE messages SET seen=1", []).unwrap();
-        assert_ne!(inbox(&c, None, "inbox").unwrap()[0].from_addr, "bot@cold.io");
-        assert_eq!(apply_blocks(&mut c, 1).unwrap(), 0);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 4);
 
         // Autocomplete: the person I wrote to outranks people who only write to me; matches name or address.
         let names = |q: &str| contacts(&c, q, 8).unwrap().into_iter().map(|(_, a)| a).collect::<Vec<_>>();

@@ -36,11 +36,11 @@
   }
 }
 [data-view="inbox"] { --view: var(--green); }
+[data-view="important"] { --view: var(--yellow); }
 [data-view="notify"] { --view: var(--blue); }
 [data-view="news"] { --view: var(--magenta); }
 [data-view="new"] { --view: var(--cyan); }
-[data-view="search"] { --view: var(--yellow); }
-[data-view="compose"] { --view: var(--fg); }
+[data-view="search"], [data-view="compose"] { --view: var(--fg); }
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
@@ -132,6 +132,9 @@ main { position: relative; min-height: 0; overflow: hidden; }
 #c-files button:focus-visible, #r-meta button:focus-visible { outline: 1px solid var(--view); outline-offset: 1px; }
 #c-files .size, #r-meta .size { color: var(--dim); }
 
+/* Files held over the window: say what letting go will do. */
+body.dropping main::after { content: "drop to attach"; position: absolute; inset: 8px; display: grid; place-items: center; border: 1px dashed var(--cyan); border-radius: 6px; background: color-mix(in oklch, var(--bg) 88%, transparent); color: var(--cyan); pointer-events: none; }
+
 /* ---------- add account ---------- */
 #setup { max-width: 46ch; margin: 48px auto; display: grid; gap: 14px; user-select: text; -webkit-user-select: text; }
 #setup h1 { margin: 0; font-size: 15px; font-weight: 700; }
@@ -153,6 +156,17 @@ footer > * { padding: 4px 0; }
 #toast { color: var(--fg); }
 #hint { padding-right: 1.5ch; }
 #hint kbd { font: inherit; color: var(--view); margin-left: 2ch; margin-right: 0.5ch; }
+
+/* ---------- signature editor ---------- */
+#sig { width: min(72ch, 92vw); margin-top: 14vh; padding: 12px 2ch; border: 0; border-radius: 6px; background: var(--float); color: var(--fg); font: inherit; box-shadow: 0 18px 50px -12px oklch(0 0 0 / 0.55), 0 2px 6px oklch(0 0 0 / 0.15); }
+#sig::backdrop { background: oklch(0 0 0 / 0.3); }
+#sig label { color: var(--cyan); }
+#sig select, #sig textarea { font: inherit; color: var(--fg); background: transparent; border: 0; outline: none; }
+#sig select { appearance: none; -webkit-appearance: none; }
+#sig textarea { display: block; width: 100%; margin: 8px 0; padding: 8px 1ch; resize: none; border-radius: 3px; background: var(--raise); line-height: 1.5; }
+#sig p { margin: 0; color: var(--dim); }
+#sig kbd { font: inherit; color: var(--yellow); margin-left: 1ch; }
+#sig kbd:first-child { margin-left: 0; }
 
 /* ---------- command palette ---------- */
 #palette { width: min(64ch, 92vw); margin-top: 14vh; padding: 6px; border: 0; border-radius: 6px; background: var(--float); color: var(--fg); font: inherit; box-shadow: 0 18px 50px -12px oklch(0 0 0 / 0.55), 0 2px 6px oklch(0 0 0 / 0.15); }

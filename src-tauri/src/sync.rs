@@ -558,7 +558,7 @@ mod tests {
 
         // Headers arrive and thread; bodies arrive and are searchable.
         assert!(!hub.sync_folder(&mut s, &a, "INBOX", "inbox", true).await.unwrap());
-        let rows = hub.db(|c| db::inbox(c, None, "inbox")).unwrap();
+        let rows = hub.db(|c| db::inbox(c, None, "all")).unwrap();
         let mut counts: Vec<_> = rows.iter().map(|r| r.count).collect();
         counts.sort();
         assert_eq!(counts, [1, 2]);
@@ -581,20 +581,20 @@ mod tests {
         assert_eq!((archived.len(), archived.iter().all(|r| r.seen)), (2, true));
 
         // Read state round-trips through the server.
-        let last = hub.db(|c| db::inbox(c, None, "inbox")).unwrap().remove(0);
+        let last = hub.db(|c| db::inbox(c, None, "all")).unwrap().remove(0);
         assert!(!last.seen);
         hub.db(|c| db::enqueue(c, "Marked read", &[last.id], "seen", 0)).unwrap();
         hub.run_ops(&mut s, &a).await.unwrap();
         hub.db(|c| Ok(c.execute("UPDATE messages SET seen=0", [])?)).unwrap(); // forget locally; the server must remember
         hub.sync_folder(&mut s, &a, "INBOX", "inbox", true).await.unwrap();
-        assert!(hub.db(|c| db::inbox(c, None, "inbox")).unwrap()[0].seen);
+        assert!(hub.db(|c| db::inbox(c, None, "all")).unwrap()[0].seen);
 
         // Spam empties the inbox; a message deleted elsewhere disappears on the next sync.
         hub.db(|c| db::enqueue(c, "Marked as spam", &[last.id], "spam", 0)).unwrap();
         hub.run_ops(&mut s, &a).await.unwrap();
         assert_eq!(s.select("INBOX").await.unwrap().exists, 0);
         hub.sync_folder(&mut s, &a, "INBOX", "inbox", true).await.unwrap();
-        assert!(hub.db(|c| db::inbox(c, None, "inbox")).unwrap().is_empty());
+        assert!(hub.db(|c| db::inbox(c, None, "all")).unwrap().is_empty());
         assert!(hub.db(|c| db::jobs(c)).unwrap().is_empty());
 
         // Push: an idle connection hears about new mail without polling.
@@ -609,10 +609,10 @@ mod tests {
         }
         let mut s = idle.done().await.unwrap();
         hub.sync_folder(&mut s, &a, "INBOX", "inbox", true).await.unwrap();
-        assert_eq!(hub.db(|c| db::inbox(c, None, "inbox")).unwrap()[0].subject, "New");
+        assert_eq!(hub.db(|c| db::inbox(c, None, "all")).unwrap()[0].subject, "New");
 
         // Block the sender: the sweep and any later mail from them land in the server's trash, not its spam folder.
-        let id = hub.db(|c| db::inbox(c, None, "inbox")).unwrap()[0].id;
+        let id = hub.db(|c| db::inbox(c, None, "all")).unwrap()[0].id;
         hub.db(|c| { let k = db::sender_key(c, id, true)?; db::block(c, &k, false) }).unwrap();
         hub.db(|c| Ok(c.execute("UPDATE ops SET not_before=0", [])?)).unwrap(); // skip the undo window
         hub.run_ops(&mut s, &a).await.unwrap();

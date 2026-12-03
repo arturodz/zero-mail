@@ -116,6 +116,12 @@ async fn send_mail(hub: State<'_, Arc<Hub>>, account: i64, to: String, cc: Strin
     Ok(())
 }
 
+/// Set the text appended to new drafts from an account (empty removes it).
+#[tauri::command]
+fn set_signature(hub: State<'_, Arc<Hub>>, account: i64, text: String) -> Cmd<()> {
+    hub.db(|c| db::set_signature(c, account, &text)).map_err(e)
+}
+
 /// Recipient suggestions: (name, address).
 #[tauri::command]
 fn contacts(hub: State<'_, Arc<Hub>>, query: String) -> Cmd<Vec<(String, String)>> {
@@ -130,10 +136,10 @@ fn save_attachments(hub: State<'_, Arc<Hub>>, id: i64, index: Option<u32>) -> Cm
     Ok(())
 }
 
-/// Conversations waiting in the filed views: (notifications, newsletters).
+/// Conversations waiting in each view, keyed by view name.
 #[tauri::command]
-fn counts(hub: State<'_, Arc<Hub>>, account: Option<i64>) -> Cmd<(i64, i64)> {
-    hub.read(|c| db::filed_counts(c, account)).map_err(e)
+fn counts(hub: State<'_, Arc<Hub>>, account: Option<i64>) -> Cmd<std::collections::HashMap<String, i64>> {
+    hub.read(|c| db::view_counts(c, account)).map_err(e)
 }
 
 /// Domains where blocking everyone would be a disaster.
@@ -203,7 +209,7 @@ pub fn run() {
             app.manage(hub);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, send_mail, contacts, save_attachments, undo, jobs, clear_job])
+        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, send_mail, set_signature, contacts, save_attachments, undo, jobs, clear_job])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

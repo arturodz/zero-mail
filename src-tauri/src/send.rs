@@ -112,7 +112,7 @@ mod tests {
     use mail_parser::{MessageParser, MimeHeaders};
 
     fn account() -> Account {
-        Account { id: 1, email: "me@x.com".into(), name: "Me Díaz".into(), host: "imap.x.com".into(), port: 993, username: "me@x.com".into() }
+        Account { id: 1, email: "me@x.com".into(), name: "Me Díaz".into(), host: "imap.x.com".into(), port: 993, username: "me@x.com".into(), signature: String::new() }
     }
     fn draft() -> Draft {
         Draft { to: "Ana <ana@y.org>, b@z.io".into(), cc: "c@z.io".into(), bcc: "hidden@z.io".into(), subject: "Re: ¿Café?".into(), body: "sí, mañana\n> ¿café?".into(), reply: Some(("p@x".into(), "root@x".into())), files: vec![("notas año.pdf".into(), b"%PDF-1.4 data".to_vec())] }
