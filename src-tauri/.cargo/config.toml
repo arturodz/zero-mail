@@ -1,0 +1,6 @@
+# macOS dev builds are re-signed with a stable identity before they run, so the Keychain's
+# "Always Allow" keeps matching after every rebuild (an unsigned build looks like a new app each time).
+[target.aarch64-apple-darwin]
+runner = "./dev-run.sh"
+[target.x86_64-apple-darwin]
+runner = "./dev-run.sh"

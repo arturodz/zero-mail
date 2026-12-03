@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zero</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <header data-tauri-drag-region>
+      <nav id="views" aria-label="Views"></nav>
+      <nav id="tabs" aria-label="Accounts" data-tauri-drag-region></nav>
+      <input id="search" type="search" placeholder="Search" aria-label="Search mail" autocomplete="off" spellcheck="false" />
+    </header>
+
+    <main>
+      <div id="list" role="listbox" aria-label="Conversations" tabindex="-1"><div id="spacer"></div></div>
+      <p id="empty" hidden></p>
+
+      <article id="reader" hidden>
+        <h1 id="r-subject"></h1>
+        <div id="r-meta"></div>
+        <p id="r-note" hidden></p>
+        <iframe id="r-body" title="Message" sandbox="allow-scripts"></iframe>
+      </article>
+
+      <form id="compose" hidden>
+        <label id="c-from"><span>from:</span><select name="from"></select></label>
+        <label><span>to:</span><input name="to" autocomplete="off" spellcheck="false" /></label>
+        <label><span>cc:</span><input name="cc" autocomplete="off" spellcheck="false" /></label>
+        <label><span>bcc:</span><input name="bcc" autocomplete="off" spellcheck="false" /></label>
+        <label><span>subject:</span><input name="subject" autocomplete="off" /></label>
+        <ul id="c-suggest" role="listbox" aria-label="Contacts" hidden></ul>
+        <textarea name="body" aria-label="Message"></textarea>
+        <div id="c-files"></div>
+        <input id="c-pick" type="file" multiple hidden />
+      </form>
+
+      <form id="setup" hidden>
+        <h1>Add an account</h1>
+        <p>For Gmail, use an <a id="app-pw" href="https://myaccount.google.com/apppasswords">app password</a>. It is stored in your keychain, never on disk.</p>
+        <label>Email <input name="email" type="email" required autocomplete="off" /></label>
+        <label>Your name <input name="name" autocomplete="off" /></label>
+        <label>Password <input name="password" type="password" required /></label>
+        <label>IMAP server <input name="host" required autocomplete="off" spellcheck="false" /></label>
+        <label>Port <input name="port" type="number" value="993" required /></label>
+        <p id="setup-error" role="alert"></p>
+        <button type="submit">Connect</button>
+      </form>
+    </main>
+
+    <footer>
+      <span id="mode"></span>
+      <span id="status" role="status"></span>
+      <span id="toast" role="status"></span>
+      <span id="hint">⌘K commands</span>
+    </footer>
+
+    <dialog id="palette" aria-label="Commands">
+      <div id="p-prompt"><input id="p-input" placeholder="command" aria-label="Command" autocomplete="off" spellcheck="false" /></div>
+      <ul id="p-list" role="listbox"></ul>
+    </dialog>
+  </body>
+</html>

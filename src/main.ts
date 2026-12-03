@@ -1,0 +1,726 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
+
+type Account = { id: number; email: string; name: string };
+type Row = { id: number; account_id: number; subject: string; from_name: string; from_addr: string; date: number; seen: boolean; flagged: boolean; snippet: string; fresh: boolean; important: boolean; count: number };
+type Full = { id: number; account_id: number; message_id: string; cc_addrs: string; reply_to: string; attachments: string; subject: string; from_name: string; from_addr: string; to_addrs: string; date: number; list_unsub: string; body_text: string | null; body_html: string | null };
+type Job = { id: number; label: string; total: number; pending: number; failed: number };
+type Command = { name: string; keys: string; run: () => void };
+
+const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+const list = $("list"), spacer = $("spacer"), empty = $("empty"), reader = $("reader"), setup = $<HTMLFormElement>("setup");
+const searchBox = $<HTMLInputElement>("search"), palette = $<HTMLDialogElement>("palette"), pInput = $<HTMLInputElement>("p-input"), pList = $("p-list");
+const frame = $<HTMLIFrameElement>("r-body");
+const compose = $<HTMLFormElement>("compose"), suggest = $("c-suggest"), picker = $<HTMLInputElement>("c-pick");
+// The wordmark, drawn in box characters; each letter is coloured separately.
+const LETTERS: [string, string[]][] = [
+  ["z", ["███████╗", "╚══███╔╝", "  ███╔╝ ", " ███╔╝  ", "███████╗", "╚══════╝"]],
+  ["e", ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"]],
+  ["r", ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██║  ██║", "╚═╝  ╚═╝"]],
+  ["o", [" ██████╗ ", "██╔═══██╗", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "]],
+];
+function logo() {
+  const pre = document.createElement("pre");
+  pre.className = "logo";
+  pre.setAttribute("role", "img");
+  pre.setAttribute("aria-label", "Zero");
+  for (let line = 0; line < 6; line++) {
+    for (const [cls, rows] of LETTERS) {
+      const s = document.createElement("span");
+      s.className = cls;
+      s.textContent = rows[line];
+      pre.append(s);
+    }
+    pre.append("\n");
+  }
+  return pre;
+}
+const ROW = 28; // must match .row height in styles.css
+
+let accounts: Account[] = [];
+let account: number | null = null; // null = all accounts
+let rows: Row[] = [];
+let cursor = 0;
+const selected = new Set<number>();
+let open: Full | null = null;
+let showImages = false;
+let frameToken = ""; // identifies our relay script in the current message frame
+// Senders you have approved remote images for. ponytail: localStorage; move to the database if it should follow you across machines.
+const imagesOk = new Set<string>(JSON.parse(localStorage.getItem("imageSenders") ?? "[]"));
+let query = "";
+let view: "inbox" | "new" | "notify" | "news" = "inbox";
+let filed: [number, number] = [0, 0]; // conversations waiting in Notifications, Reference
+const statuses = new Map<number, string>();
+let jobs: Job[] = [];
+
+// ---------- data ----------
+
+async function reload() {
+  const keep = rows[cursor]?.id;
+  rows = query ? await invoke<Row[]>("search", { query }) : await invoke<Row[]>("inbox", { account, view });
+  filed = await invoke<[number, number]>("counts", { account });
+  renderViews();
+  const at = rows.findIndex((r) => r.id === keep);
+  cursor = Math.max(0, Math.min(at >= 0 ? at : cursor, rows.length - 1));
+  for (const id of selected) if (!rows.some((r) => r.id === id)) selected.delete(id);
+  jobs = await invoke<Job[]>("jobs");
+  render();
+  renderStatus();
+  // The open message may have just received its body, or been removed by an action.
+  if (open) {
+    if (!rows.some((r) => r.id === open!.id)) rows[cursor] ? openMessage() : closeReader();
+    else if (open.body_text === null) openMessage();
+  }
+}
+
+// The first change shows at once; a burst (sync, a bulk job) is folded into one refresh every 150 ms.
+let reloadTimer = 0;
+let lastReload = 0;
+let stale = false;
+function reloadSoon() {
+  // A window you cannot see does no work; it catches up the moment it is shown again.
+  if (document.hidden) { stale = true; return; }
+  if (reloadTimer) return;
+  reloadTimer = setTimeout(() => { reloadTimer = 0; lastReload = performance.now(); void reload(); }, Math.max(0, 150 - (performance.now() - lastReload)));
+}
+
+function targets(): number[] {
+  return selected.size ? [...selected] : rows[cursor] ? [rows[cursor].id] : [];
+}
+
+async function act(action: string, ids = targets(), quiet = false) {
+  if (!ids.length) return;
+  selected.clear();
+  // Things that leave the list leave it now; the backend catches up. Waiting for it made quick follow-up keys hit stale rows.
+  if (["archive", "done", "trash", "spam"].includes(action)) {
+    const gone = new Set(ids);
+    const next = rows.slice(cursor).find((r) => !gone.has(r.id)) ?? rows.slice(0, cursor).reverse().find((r) => !gone.has(r.id));
+    rows = rows.filter((r) => !gone.has(r.id));
+    cursor = next ? rows.indexOf(next) : 0;
+    render();
+    if (open) rows[cursor] ? void openMessage() : closeReader();
+  }
+  await invoke("act", { ids, action });
+  if (!quiet) toast("Z to undo");
+}
+
+async function screen(verdict: "allow" | "notify" | "news" | "important" | "block" | "block_domain" | "block_spam") {
+  const r = rows[cursor];
+  if (!r) return;
+  try {
+    const who = await invoke<string>("screen", { id: r.id, verdict });
+    toast(verdict === "allow" ? `Accepted ${who}` : verdict === "notify" ? `${who} now goes to Notifications (G N)  ·  A to undo` : verdict === "news" ? `${who} now goes to Reference (G L)  ·  A to undo` : verdict === "important" ? `${who} is important: their unread mail is listed first  ·  A to undo` : `${verdict === "block_spam" ? "Blocked and reported" : "Blocked"} ${who}  ·  Z to undo`);
+  } catch (err) {
+    toast(String(err));
+  }
+}
+
+// ---------- list ----------
+
+const day = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const time = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+function when(ts: number) {
+  const d = new Date(ts * 1000), now = new Date();
+  if (d.toDateString() === now.toDateString()) return time.format(d);
+  return d.getFullYear() === now.getFullYear() ? day.format(d) : d.toLocaleDateString();
+}
+
+function el(tag: string, cls: string, text: string) {
+  const e = document.createElement(tag);
+  e.className = cls;
+  e.textContent = text; // message data only ever enters the page as text
+  return e;
+}
+
+// Only the rows on screen exist in the DOM, so 100k results scroll like 20.
+let shownRows = ""; // which slice of the list is in the DOM
+function render(scrolling = false) {
+  if (scrolling) {
+    // Scrolling within the rows already drawn (there are spares above and below) needs no work at all.
+    const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5), last = Math.min(rows.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 5);
+    if (`${first}-${last}` === shownRows) return;
+  }
+  const viewing = !open && setup.hidden;
+  list.hidden = !viewing;
+  empty.hidden = !viewing || rows.length > 0;
+  const nothing = query ? "no results" : view === "new" ? "no new senders" : view === "notify" ? "no notifications" : view === "news" ? "no reference mail" : accounts.length ? "inbox zero" : "";
+  if (empty.dataset.text !== nothing) {
+    empty.dataset.text = nothing;
+    empty.replaceChildren(...(nothing === "inbox zero" ? [logo()] : []), nothing);
+  }
+  const where = !compose.hidden ? "compose" : query ? "search" : view;
+  document.body.dataset.view = where;
+  $("mode").textContent = { inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", search: "search", compose: sending ? "sending…" : "compose" }[where];
+  const keys = !compose.hidden ? "⌘↵ send|⌘⇧a attach|esc discard" : (view === "new" ? "a accept|p important|n notification|l reference|b block|! block+spam"
+    : view === "inbox" ? "e done|b block|n notification|l reference|p important"
+    : "a back to inbox|e done") + "|c compose|r reply|⌘k commands";
+  $("hint").replaceChildren(...keys.split("|").flatMap((k) => [el("kbd", "", k.split(" ")[0]), k.slice(k.indexOf(" ") + 1)]));
+  spacer.style.height = `${rows.length * ROW}px`;
+  const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5);
+  const last = Math.min(rows.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 5);
+  shownRows = `${first}-${last}`;
+  const out: HTMLElement[] = [];
+  for (let i = first; i < last; i++) {
+    const r = rows[i];
+    const row = el("div", "row" + (r.seen ? "" : " unread") + (i === cursor ? " cursor" : "") + (selected.has(r.id) ? " selected" : ""), "");
+    row.style.top = `${i * ROW}px`;
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(i === cursor));
+    row.dataset.i = String(i);
+    // One flag per row, most specific first: + selected, * starred, ! important sender, ? new sender, N unread.
+    const flag = selected.has(r.id) ? ["m-sel", "+"] : r.flagged ? ["m-star", "*"] : r.important ? ["m-important", "!"] : r.fresh ? ["m-new", "?"] : r.seen ? ["", ""] : ["m-unread", "N"];
+    const subject = el("span", "", "");
+    subject.append(el("span", "subject", r.subject || "(no subject)"), r.snippet ? ` ${r.snippet}` : "");
+    row.append(
+      el("span", "mark " + flag[0], flag[1]),
+      el("span", "from" + (r.important ? " f-important" : r.fresh ? " f-new" : ""), (r.from_name || r.from_addr) + (r.count > 1 ? ` (${r.count})` : "")),
+      subject,
+      el("span", "date", when(r.date)),
+    );
+    out.push(row);
+  }
+  spacer.replaceChildren(...out);
+}
+
+function move(delta: number) {
+  if (!rows.length) return;
+  cursor = Math.max(0, Math.min(rows.length - 1, cursor + delta));
+  if (open) return void openMessage();
+  const top = cursor * ROW;
+  if (top < list.scrollTop) list.scrollTop = top;
+  else if (top + ROW > list.scrollTop + list.clientHeight) list.scrollTop = top + ROW - list.clientHeight;
+  render();
+}
+
+// ---------- reader ----------
+
+function size(bytes: number) {
+  return bytes < 1024 ? `${bytes} B` : bytes < 1048576 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+function escapeHtml(s: string) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+}
+
+async function openMessage() {
+  const r = rows[cursor];
+  if (!r) return closeReader();
+  if (open?.id !== r.id) showImages = imagesOk.has(r.from_addr);
+  const m = (open = await invoke<Full>("message", { id: r.id }));
+  if (!r.seen) void act("seen", [r.id], true);
+  $("r-subject").textContent = m.subject || "(no subject)";
+  $("r-meta").replaceChildren(
+    ...([["from", `${m.from_name} <${m.from_addr}>`.trim()], ["to", m.to_addrs || "undisclosed"], ["date", longDate.format(new Date(m.date * 1000))]] as const).map(([k, v]) => {
+      const line = el("div", "", "");
+      line.append(el("span", "k", k + ":"), el("span", "", v));
+      return line;
+    }),
+  );
+  const files: [string, number][] = m.attachments ? JSON.parse(m.attachments) : [];
+  if (files.length) {
+    const line = el("div", "", "");
+    const names = el("span", "", "");
+    names.append(...files.map(([name, bytes], index) => {
+      const b = el("button", "", name);
+      b.title = "Save to Downloads";
+      b.append(el("span", "size", ` ${size(bytes)}`));
+      b.onclick = () => void invoke("save_attachments", { id: m.id, index });
+      return b;
+    }));
+    line.append(el("span", "k", "files:"), names);
+    $("r-meta").append(line);
+  }
+  // Mail is designed for a white page. Its own dark-mode rules would paint light text on our white reader, so switch them off.
+  const light = (h: string) => h.replace(/prefers-color-scheme\s*:\s*dark/gi, "prefers-color-scheme:none");
+  const html = light(m.body_html ?? "") || (m.body_text ? `<pre style="white-space:pre-wrap;font:inherit">${escapeHtml(m.body_text)}</pre>` : "");
+  const blocked = !showImages && /<img[^>]+src\s*=\s*["']?https?:/i.test(html);
+  const note = $("r-note");
+  note.hidden = !blocked && m.body_text !== null;
+  note.textContent = m.body_text === null ? "Loading…" : "Remote images blocked (they tell senders you opened this). Press I to load them, now and for this sender from here on.";
+  // The frame is sandboxed into its own origin and its CSP allows exactly one script: our relay, which forwards
+  // keys and link clicks to the app. Nothing in the mail itself can run, and remote loads stay off unless asked for.
+  // (Listening from outside the frame is not an option: WebKit will not fire parent listeners in a sandboxed frame.)
+  frameToken = crypto.randomUUID();
+  const relay = `<script nonce="${frameToken}">addEventListener("keydown",e=>{if(!["ArrowDown","ArrowUp"," ","PageDown","PageUp","Home","End"].includes(e.key))parent.postMessage({zero:"${frameToken}",key:e.key,meta:e.metaKey,ctrl:e.ctrlKey,alt:e.altKey},"*")});addEventListener("message",e=>{const d=e.data;if(d&&d.zero==="${frameToken}")scrollBy(0,d.page?d.page*innerHeight*.85:d.line*60)});addEventListener("click",e=>{const a=e.target.closest&&e.target.closest("a[href]");if(a){e.preventDefault();parent.postMessage({zero:"${frameToken}",href:a.href},"*")}});</` + `script>`;
+  // Replacing the frame's document destroys whatever had focus in it; take focus back first so no keystroke is lost mid-load.
+  if (document.activeElement === frame) frame.blur();
+  const img = showImages ? "img-src data: cid: https: http:;" : "img-src data: cid:;";
+  frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${frameToken}'; style-src 'unsafe-inline'; font-src data:; ${img}">${relay}
+<style>:root{color-scheme:only light !important}body{background:#fff;font:14px/1.5 -apple-system,system-ui,sans-serif;color:#1b1b1f;margin:16px 0;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>${html}`;
+  reader.hidden = false;
+  list.hidden = true;
+  empty.hidden = true;
+}
+
+// Keys pressed and links clicked inside the message arrive here (see the relay script in openMessage).
+window.addEventListener("message", (e) => {
+  if (e.source !== frame.contentWindow || e.data?.zero !== frameToken) return;
+  const d = e.data as { key?: string; meta?: boolean; ctrl?: boolean; alt?: boolean; href?: string };
+  if (d.href) { if (/^(https?|mailto):/i.test(d.href)) void openUrl(d.href); }
+  else if (d.key) onKey({ key: d.key, metaKey: !!d.meta, ctrlKey: !!d.ctrl, altKey: !!d.alt, target: document.body, preventDefault() {} } as unknown as KeyboardEvent);
+});
+
+function closeReader() {
+  open = null;
+  reader.hidden = true;
+  list.hidden = false;
+  frame.srcdoc = "";
+  list.focus(); // the hidden message frame must not keep the keyboard
+  render();
+  list.scrollTop = Math.max(0, cursor * ROW - list.clientHeight / 2);
+}
+
+// ---------- accounts, status ----------
+
+function renderTabs() {
+  const tabs: [number | null, string][] = [[null, "all"], ...accounts.map((a) => [a.id, a.email] as [number, string])];
+  $("tabs").replaceChildren(
+    ...(accounts.length > 1 ? tabs : []).map(([id, label], i) => {
+      const b = el("button", "", label);
+      b.title = `Shortcut: ⌘${i}`;
+      b.setAttribute("aria-current", String(id === account));
+      b.onclick = () => switchAccount(i);
+      return b;
+    }),
+  );
+}
+
+// Where you are: one tab per view, with what is waiting in the filed ones.
+function renderViews() {
+  const tabs: [typeof view, string, string][] = [
+    ["inbox", "inbox", "g i"],
+    ["notify", "notifications", "g n"],
+    ["news", "reference", "g l"],
+    ["new", "new senders", "g s"],
+  ];
+  const waiting: Partial<Record<typeof view, number>> = { notify: filed[0], news: filed[1] };
+  $("views").replaceChildren(
+    ...(accounts.length ? tabs : []).map(([id, label, keys]) => {
+      const b = el("button", "", label);
+      b.dataset.view = id;
+      if (waiting[id]) b.append(el("span", "n", String(waiting[id])));
+      b.title = `Shortcut: ${keys}`;
+      b.setAttribute("aria-current", String(id === view && !query));
+      b.onclick = () => goView(id);
+      return b;
+    }),
+  );
+}
+
+function switchAccount(index: number) {
+  if (index > accounts.length) return;
+  account = index === 0 ? null : accounts[index - 1].id;
+  clearSearch();
+  cursor = 0;
+  list.scrollTop = 0;
+  renderTabs();
+  void reload();
+}
+
+function renderStatus() {
+  const s = $("status");
+  const parts: HTMLElement[] = [];
+  for (const j of jobs) {
+    // Single actions inside their undo window are noise; show real background work and every failure.
+    if (j.failed) parts.push(el("span", "bad", `${j.label}: ${j.failed} failed (⌘K → Dismiss failed actions)  `));
+    else if (j.total > 1) parts.push(el("span", "", `${j.label}: ${j.total - j.pending}/${j.total}  `));
+  }
+  for (const a of accounts) {
+    const t = statuses.get(a.id);
+    if (t) parts.push(el("span", t.startsWith("Offline") ? "bad" : "", `${accounts.length > 1 ? a.email + ": " : ""}${t}  `));
+  }
+  s.replaceChildren(...parts);
+}
+
+let toastTimer = 0;
+function toast(text: string) {
+  $("toast").textContent = text;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => ($("toast").textContent = ""), 6000);
+}
+
+function showSetup() {
+  open = null;
+  reader.hidden = true;
+  list.hidden = true;
+  empty.hidden = true;
+  setup.hidden = false;
+  (setup.elements.namedItem("email") as HTMLInputElement).focus();
+}
+
+const HOSTS: Record<string, string> = { "gmail.com": "imap.gmail.com", "googlemail.com": "imap.gmail.com", "icloud.com": "imap.mail.me.com", "me.com": "imap.mail.me.com", "outlook.com": "outlook.office365.com", "hotmail.com": "outlook.office365.com", "fastmail.com": "imap.fastmail.com", "yahoo.com": "imap.mail.yahoo.com" };
+setup.addEventListener("input", (e) => {
+  const f = setup.elements, t = e.target as HTMLInputElement;
+  if (t.name !== "email") return;
+  const domain = t.value.split("@")[1]?.toLowerCase() ?? "";
+  // ponytail: guesses imap.<domain>; Google Workspace domains need imap.gmail.com typed in. Add MX lookup if this annoys.
+  (f.namedItem("host") as HTMLInputElement).value = domain ? (HOSTS[domain] ?? `imap.${domain}`) : "";
+});
+setup.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const v = Object.fromEntries(new FormData(setup)) as Record<string, string>;
+  const button = setup.querySelector("button")!;
+  button.disabled = true;
+  $("setup-error").textContent = "Connecting…";
+  try {
+    await invoke("add_account", { email: v.email.trim(), name: v.name.trim(), host: v.host.trim(), port: Number(v.port), username: v.email.trim(), password: v.password });
+    setup.reset();
+    setup.hidden = true;
+    list.hidden = false;
+    $("setup-error").textContent = "";
+    await start();
+  } catch (err) {
+    $("setup-error").textContent = String(err);
+  } finally {
+    button.disabled = false;
+  }
+});
+$("app-pw").addEventListener("click", (e) => { e.preventDefault(); void openUrl((e.currentTarget as HTMLAnchorElement).href); });
+
+// ---------- compose ----------
+
+type Upload = { name: string; bytes: number; data: string };
+const MAX_ATTACH = 25 * 1048576; // what most servers accept for a whole message
+let draftFiles: Upload[] = [];
+let replyTo: number | null = null;
+let sending = false;
+let pristine = ""; // the draft as opened, to tell whether there is anything to lose
+let discardArmed = -Infinity; // when Esc was last pressed on a draft worth keeping
+const field = (name: string) => compose.elements.namedItem(name) as HTMLInputElement;
+const draftText = () => ["to", "cc", "bcc", "subject", "body"].map((n) => field(n).value).join("\u0000") + draftFiles.length;
+
+function openCompose(d: { from?: number; to?: string; cc?: string; subject?: string; body?: string; reply?: number } = {}) {
+  if (!accounts.length) return;
+  field("from").replaceChildren(...accounts.map((a) => { const o = el("option", "", a.email) as HTMLOptionElement; o.value = String(a.id); return o; }));
+  field("from").value = String(d.from ?? account ?? accounts[0].id);
+  $("c-from").hidden = accounts.length < 2;
+  field("to").value = d.to ?? "";
+  field("cc").value = d.cc ?? "";
+  field("bcc").value = "";
+  field("subject").value = d.subject ?? "";
+  field("body").value = d.body ?? "";
+  replyTo = d.reply ?? null;
+  draftFiles = [];
+  renderFiles();
+  pristine = draftText();
+  discardArmed = -Infinity;
+  compose.hidden = false;
+  render();
+  const start = d.to ? field("body") : field("to");
+  start.focus();
+  start.setSelectionRange(0, 0);
+}
+
+function closeCompose() {
+  compose.hidden = true;
+  suggestions = [];
+  renderSuggest();
+  render();
+  list.focus();
+}
+
+const mailbox = (name: string, addr: string) => (name ? `${name.replace(/[<>,;"]/g, "").trim()} <${addr}>` : addr);
+const addrs = (list: string) => list.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+
+async function reply(mode: "reply" | "all" | "forward") {
+  const id = open?.id ?? rows[cursor]?.id;
+  if (!id) return;
+  const m = await invoke<Full>("message", { id });
+  const text = (m.body_text ?? "").trimEnd();
+  const date = longDate.format(new Date(m.date * 1000));
+  const subject = (prefix: string, has: RegExp) => (has.test(m.subject) ? m.subject : `${prefix} ${m.subject}`);
+  if (mode === "forward") {
+    // ponytail: forwards the text only; the original's attachments are not carried over.
+    return openCompose({ from: m.account_id, subject: subject("Fwd:", /^fwd?:/i), body: `\n\n---------- Forwarded message ----------\nfrom: ${mailbox(m.from_name, m.from_addr)}\ndate: ${date}\nsubject: ${m.subject}\nto: ${m.to_addrs}\n\n${text}` });
+  }
+  const mine = new Set(accounts.map((a) => a.email.toLowerCase()));
+  const to = m.reply_to || mailbox(m.from_name, m.from_addr);
+  const already = new Set([m.from_addr, ...addrs(m.reply_to)]);
+  const others = [...new Set([...addrs(m.to_addrs), ...addrs(m.cc_addrs)])].filter((x) => !mine.has(x) && !already.has(x));
+  openCompose({
+    from: m.account_id,
+    to,
+    cc: mode === "all" ? others.join(", ") : "",
+    subject: subject("Re:", /^re:/i),
+    body: `\n\nOn ${date}, ${m.from_name || m.from_addr} wrote:\n${text.split("\n").map((l) => "> " + l).join("\n")}`,
+    reply: m.id,
+  });
+}
+
+async function sendDraft() {
+  if (sending) return;
+  const v = (n: string) => field(n).value;
+  if (![v("to"), v("cc"), v("bcc")].some((x) => x.trim())) { toast("add a recipient"); return field("to").focus(); }
+  sending = true;
+  render();
+  try {
+    await invoke("send_mail", { account: Number(v("from")), to: v("to"), cc: v("cc"), bcc: v("bcc"), subject: v("subject"), body: v("body"), replyTo, files: draftFiles.map(({ name, data }) => ({ name, data })) });
+    sending = false;
+    closeCompose();
+    toast("sent");
+  } catch (err) {
+    sending = false;
+    render();
+    toast(String(err)); // the draft stays open: nothing is lost on a failed send
+  }
+}
+
+function renderFiles() {
+  $("c-files").replaceChildren(
+    ...(draftFiles.length ? [el("span", "", "files:   ")] : []),
+    ...draftFiles.map((f, i) => {
+      const b = el("button", "", f.name) as HTMLButtonElement;
+      b.type = "button";
+      b.title = "Remove";
+      b.append(el("span", "size", ` ${size(f.bytes)} ×`));
+      b.onclick = () => { draftFiles.splice(i, 1); renderFiles(); };
+      return b;
+    }),
+  );
+}
+
+picker.addEventListener("change", async () => {
+  for (const f of [...(picker.files ?? [])]) {
+    if (draftFiles.reduce((n, x) => n + x.bytes, f.size) > MAX_ATTACH) { toast(`${f.name} would take the message over 25 MB`); continue; }
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    draftFiles.push({ name: f.name, bytes: f.size, data: btoa(bin) });
+  }
+  picker.value = "";
+  renderFiles();
+  field("body").focus();
+});
+
+// Recipient autocomplete from everyone you have exchanged mail with.
+let suggestions: [string, string][] = [];
+let suggestIndex = 0;
+let suggestFor: HTMLInputElement | null = null;
+function renderSuggest() {
+  suggest.hidden = !suggestions.length;
+  if (suggestions.length && suggestFor) suggestFor.closest("label")!.after(suggest);
+  suggest.replaceChildren(
+    ...suggestions.map(([name, addr], i) => {
+      const li = el("li", "", name || addr);
+      if (name) li.append(el("span", "addr", addr));
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", String(i === suggestIndex));
+      li.onmousedown = (e) => { e.preventDefault(); suggestIndex = i; acceptSuggest(); };
+      return li;
+    }),
+  );
+}
+function acceptSuggest() {
+  const pick = suggestions[suggestIndex];
+  if (!pick || !suggestFor) return;
+  const parts = suggestFor.value.split(",");
+  parts[parts.length - 1] = (parts.length > 1 ? " " : "") + mailbox(pick[0], pick[1]);
+  suggestFor.value = parts.join(",") + ", ";
+  suggestions = [];
+  renderSuggest();
+}
+compose.addEventListener("input", async (e) => {
+  const t = e.target as HTMLInputElement;
+  if (!["to", "cc", "bcc"].includes(t.name)) return;
+  suggestFor = t;
+  const token = t.value.split(",").pop()!.trim();
+  const found = token ? await invoke<[string, string][]>("contacts", { query: token }) : [];
+  if (suggestFor !== t || t.value.split(",").pop()!.trim() !== token) return; // a newer keystroke owns the list
+  suggestions = found;
+  suggestIndex = 0;
+  renderSuggest();
+});
+compose.addEventListener("focusout", () => { suggestions = []; renderSuggest(); });
+compose.addEventListener("submit", (e) => e.preventDefault());
+
+function composeKey(e: KeyboardEvent) {
+  const mod = e.metaKey || e.ctrlKey;
+  if (suggestions.length) {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { suggestIndex = (suggestIndex + (e.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length; renderSuggest(); return e.preventDefault(); }
+    if (e.key === "Enter" || e.key === "Tab") { acceptSuggest(); return e.preventDefault(); }
+    if (e.key === "Escape") { suggestions = []; renderSuggest(); return e.preventDefault(); }
+  }
+  if (mod && e.key === "Enter") { void sendDraft(); return e.preventDefault(); }
+  if (mod && e.shiftKey && e.key.toLowerCase() === "a") { picker.click(); return e.preventDefault(); }
+  if (e.key === "Enter" && e.target instanceof HTMLInputElement) return e.preventDefault(); // Enter in a header field is not "send"
+  if (e.key === "Escape") {
+    e.preventDefault();
+    if (sending) return;
+    // A draft with something in it takes two presses to throw away.
+    if (draftText() === pristine || performance.now() - discardArmed < 3000) return closeCompose();
+    discardArmed = performance.now();
+    toast("esc again to discard this draft");
+  }
+}
+
+// ---------- search ----------
+
+let searchTimer = 0;
+searchBox.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    query = searchBox.value.trim();
+    cursor = 0;
+    list.scrollTop = 0;
+    selected.clear();
+    if (open) closeReader();
+    void reload();
+  }, 40);
+});
+function clearSearch() {
+  searchBox.value = "";
+  query = "";
+  selected.clear();
+}
+
+// ---------- commands ----------
+
+const commands: Command[] = [
+  { name: "Next conversation", keys: "j", run: () => move(1) },
+  { name: "Previous conversation", keys: "k", run: () => move(-1) },
+  { name: "Open conversation", keys: "Enter", run: () => void openMessage() },
+  { name: "Back to list", keys: "Escape", run: back },
+  { name: "Archive", keys: "e", run: () => void act("archive") },
+  { name: "Trash", keys: "#", run: () => void act("trash") },
+  { name: "Block sender and report as spam", keys: "!", run: () => void screen("block_spam") },
+  { name: "Mark this message as spam (no block)", keys: "", run: () => void act("spam") },
+  { name: "Toggle read", keys: "u", run: () => { const r = rows[cursor]; if (r) void act(r.seen ? "unseen" : "seen", targets(), true); } },
+  { name: "Mark all as read (everything in this view)", keys: "", run: () => void act("seen", rows.filter((r) => !r.seen).map((r) => r.id)) },
+  { name: "Mark all as done (read and archive everything in this view)", keys: "", run: () => void act("done", rows.map((r) => r.id)) },
+  { name: "Toggle star", keys: "s", run: () => { const r = rows[cursor]; if (r) void act(r.flagged ? "unflag" : "flag", targets(), true); } },
+  { name: "Select conversation", keys: "x", run: () => { const r = rows[cursor]; if (!r) return; selected.has(r.id) ? selected.delete(r.id) : selected.add(r.id); move(1); render(); } },
+  { name: "Select all", keys: "⌘a", run: () => { rows.forEach((r) => selected.add(r.id)); render(); } },
+  { name: "Undo", keys: "z", run: async () => { const label = await invoke<string | null>("undo"); toast(label ? `Undone: ${label}` : "Nothing to undo"); } },
+  { name: "Search", keys: "/", run: () => { searchBox.focus(); searchBox.select(); } },
+  { name: "Compose", keys: "c", run: () => openCompose() },
+  { name: "Reply", keys: "r", run: () => void reply("reply") },
+  { name: "Reply all", keys: "R", run: () => void reply("all") },
+  { name: "Forward", keys: "f", run: () => void reply("forward") },
+  { name: "Save attachments to Downloads", keys: "d", run: () => { const id = open?.id ?? rows[cursor]?.id; if (id) void invoke("save_attachments", { id, index: null }); } },
+  { name: "Accept sender", keys: "a", run: () => void screen("allow") },
+  { name: "Mark sender as important", keys: "p", run: () => void screen("important") },
+  { name: "Mark sender as notification", keys: "n", run: () => void screen("notify") },
+  { name: "Mark sender as reference (newsletters, reading)", keys: "l", run: () => void screen("news") },
+  { name: "Block sender", keys: "b", run: () => void screen("block") },
+  { name: "Block sender's whole domain", keys: "", run: () => void screen("block_domain") },
+  { name: "Go to inbox", keys: "g i", run: () => goView("inbox") },
+  { name: "Go to notifications", keys: "g n", run: () => goView("notify") },
+  { name: "Go to reference", keys: "g l", run: () => goView("news") },
+  { name: "Go to new senders", keys: "g s", run: () => goView("new") },
+  { name: "Go to top", keys: "g g", run: () => move(-rows.length) },
+  { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
+  { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
+  { name: "Add account", keys: "", run: showSetup },
+  { name: "Dismiss failed actions", keys: "", run: async () => { for (const j of jobs) if (j.failed && j.pending === 0) await invoke("clear_job", { id: j.id }); } },
+  { name: "Command palette", keys: "⌘k", run: openPalette },
+  ...Array.from({ length: 10 }, (_, i) => ({ name: i ? `Switch to account ${i}` : "All accounts", keys: `⌘${i}`, run: () => switchAccount(i) })),
+];
+const byKeys = new Map(commands.filter((c) => c.keys).map((c) => [c.keys, c]));
+
+function goView(to: typeof view) {
+  view = to;
+  renderViews();
+  clearSearch();
+  cursor = 0;
+  list.scrollTop = 0;
+  if (open) closeReader();
+  void reload();
+}
+
+function back() {
+  if (!setup.hidden && accounts.length) { setup.hidden = true; list.hidden = false; render(); }
+  else if (open) closeReader();
+  else if (selected.size) { selected.clear(); render(); }
+  else if (query) { clearSearch(); void reload(); }
+  else if (view !== "inbox") goView("inbox");
+}
+
+let chord = "";
+let chordTimer = 0;
+function onKey(e: KeyboardEvent) {
+  if (palette.open) return;
+  if (!compose.hidden) return composeKey(e);
+  const typing = e.target instanceof HTMLInputElement;
+  if (e.key === "Escape") {
+    if (typing) (e.target as HTMLElement).blur();
+    if (e.target === searchBox) list.focus();
+    else back();
+    return e.preventDefault();
+  }
+  if (e.target === searchBox && (e.key === "Enter" || e.key === "ArrowDown")) { searchBox.blur(); return e.preventDefault(); }
+  // In a message, arrows / space / page keys scroll it; j and k still step to the next and previous conversation.
+  const scroll: Record<string, object> = { ArrowDown: { line: 1 }, ArrowUp: { line: -1 }, " ": { page: e.shiftKey ? -1 : 1 }, PageDown: { page: 1 }, PageUp: { page: -1 } };
+  if (open && !typing && !e.metaKey && scroll[e.key]) {
+    frame.contentWindow?.postMessage({ zero: frameToken, ...scroll[e.key] }, "*");
+    return e.preventDefault();
+  }
+  let key = e.key === "ArrowDown" ? "j" : e.key === "ArrowUp" ? "k" : e.key;
+  if (e.metaKey || e.ctrlKey) key = "⌘" + key.toLowerCase();
+  else if (typing || e.altKey) return;
+  const cmd = byKeys.get(chord ? `${chord} ${key}` : key);
+  clearTimeout(chordTimer);
+  if (cmd) { chord = ""; e.preventDefault(); return void cmd.run(); }
+  // First half of a two-key command such as "g i".
+  chord = !chord && [...byKeys.keys()].some((k) => k.startsWith(key + " ")) ? key : "";
+  if (chord) { e.preventDefault(); chordTimer = setTimeout(() => (chord = ""), 1200); }
+}
+window.addEventListener("keydown", onKey);
+
+// ---------- palette ----------
+
+let pMatches: Command[] = [];
+let pIndex = 0;
+function openPalette() {
+  pInput.value = "";
+  palette.showModal();
+  renderPalette();
+}
+function renderPalette() {
+  const q = pInput.value.toLowerCase();
+  pMatches = commands.filter((c) => c.name.toLowerCase().includes(q) && !(c.name.startsWith("Switch to account") && Number(c.keys.slice(1)) > accounts.length));
+  pIndex = Math.min(pIndex, Math.max(0, pMatches.length - 1));
+  pList.replaceChildren(
+    ...pMatches.map((c, i) => {
+      const li = el("li", "", c.name);
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", String(i === pIndex));
+      li.append(el("kbd", "", c.keys));
+      li.onclick = () => { palette.close(); c.run(); };
+      return li;
+    }),
+  );
+  pList.children[pIndex]?.scrollIntoView({ block: "nearest" });
+}
+pInput.addEventListener("input", () => { pIndex = 0; renderPalette(); });
+pInput.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { pIndex = (pIndex + (e.key === "ArrowDown" ? 1 : pMatches.length - 1)) % Math.max(1, pMatches.length); renderPalette(); e.preventDefault(); }
+  else if (e.key === "Enter") { const c = pMatches[pIndex]; palette.close(); c?.run(); e.preventDefault(); }
+});
+
+// ---------- boot ----------
+
+list.addEventListener("scroll", () => render(true), { passive: true });
+window.addEventListener("resize", () => render());
+document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) { stale = false; reloadSoon(); } });
+list.addEventListener("click", (e) => {
+  const row = (e.target as Element).closest<HTMLElement>(".row");
+  if (!row) return;
+  cursor = Number(row.dataset.i);
+  void openMessage();
+});
+
+async function start() {
+  accounts = await invoke<Account[]>("accounts");
+  renderTabs();
+  if (!accounts.length) return showSetup();
+  await reload();
+}
+
+document.documentElement.classList.toggle("mac", navigator.userAgent.includes("Mac")); // leaves room for the window controls
+searchBox.placeholder = "/ search";
+void listen("changed", reloadSoon);
+void listen<string>("notice", (e) => toast(e.payload));
+void listen<[number, string]>("status", (e) => { statuses.set(e.payload[0], e.payload[1]); renderStatus(); });
+void start();

@@ -1,0 +1,25 @@
+{
+  "name": "zero",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "test:ui": "./scripts/test-ui.sh",
+    "test": "cd src-tauri && cargo test --lib",
+    "test:imap": "./scripts/test-imap.sh"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-opener": "^2"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "playwright-core": "^1.65.2",
+    "typescript": "~6.0.3",
+    "vite": "^8.0.16"
+  }
+}
