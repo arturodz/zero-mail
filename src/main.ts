@@ -49,6 +49,7 @@ let cursor = 0;
 const selected = new Set<number>();
 let open: Full | null = null;
 let showImages = false;
+let asIs = localStorage.getItem("mailAsIs") === "1"; // show mail in its own colours even when the app is dark
 let frameToken = ""; // identifies our relay script in the current message frame
 // Senders you have approved remote images for. ponytail: localStorage; move to the database if it should follow you across machines.
 const imagesOk = new Set<string>(JSON.parse(localStorage.getItem("imageSenders") ?? "[]"));
@@ -82,7 +83,7 @@ async function reload() {
   // The open message may have just received its body, or been removed by an action.
   if (open) {
     if (!rows.some((r) => r.id === open!.id)) rows[cursor] ? openMessage() : closeReader();
-    else if (open.body_text === null) openMessage();
+    else if (open.body_text === null || open.body_html === null) openMessage(); // nothing yet, or only the text of a heavy message
   }
 }
 
@@ -233,6 +234,13 @@ function el(tag: string, cls: string, text: string) {
 }
 
 // Only the rows on screen exist in the DOM, so 100k results scroll like 20.
+// Inbox mail is downloaded as it arrives; search hits and Trash/Spam are not. Resting on one for a moment fetches
+// it and the next two, so Enter usually opens a message that is already here.
+let warmTimer = 0;
+function warm() {
+  const ids = rows.slice(cursor, cursor + 3).map((r) => r.id);
+  if (ids.length) void invoke("prefetch", { ids }); // a no-op on battery; asked again once plugged in is not worth tracking
+}
 let shownRows = ""; // which slice of the list is in the DOM
 function render(scrolling = false) {
   if (scrolling) {
@@ -241,6 +249,8 @@ function render(scrolling = false) {
     if (`${first}-${last}` === shownRows) return;
   }
   const viewing = !open && setup.hidden;
+  clearTimeout(warmTimer);
+  if (viewing && (query || view === "blocked" || view === "spam")) warmTimer = setTimeout(warm, 150);
   list.hidden = !viewing;
   empty.hidden = !viewing || rows.length > 0;
   const blank = query ? "search" : !accounts.length ? "" : view;
@@ -348,8 +358,9 @@ async function openMessage() {
   const html = light(m.body_html ?? "") || (m.body_text ? `<pre style="white-space:pre-wrap;font:inherit">${escapeHtml(m.body_text)}</pre>` : "");
   const blocked = !showImages && /<img[^>]+src\s*=\s*["']?https?:/i.test(html);
   const note = $("r-note");
-  note.hidden = !blocked && m.body_text !== null;
-  note.textContent = m.body_text === null ? "Loading…" : "Remote images blocked (they tell senders you opened this). Press I to load them, now and for this sender from here on.";
+  const partial = m.body_text !== null && m.body_html === null;
+  note.hidden = !blocked && !partial && m.body_text !== null;
+  note.textContent = m.body_text === null ? "Loading…" : partial ? "Text first: the rest of this message is still loading…" : "Remote images blocked (they tell senders you opened this). Press I to load them, now and for this sender from here on.";
   // The frame is sandboxed into its own origin and its CSP allows exactly one script: our relay, which forwards
   // keys and link clicks to the app. Nothing in the mail itself can run, and remote loads stay off unless asked for.
   // (Listening from outside the frame is not an option: WebKit will not fire parent listeners in a sandboxed frame.)
@@ -358,8 +369,13 @@ async function openMessage() {
   // Replacing the frame's document destroys whatever had focus in it; take focus back first so no keystroke is lost mid-load.
   if (document.activeElement === frame) frame.blur();
   const img = showImages ? "img-src data: cid: https: http:;" : "img-src data: cid:;";
+  // Dark mode: the whole frame is inverted from outside (styles.css), which turns any mail's white page dark without
+  // parsing its styles; pictures are inverted a second time in here so they come out as they were.
+  // ponytail: CSS background images stay inverted, and mail designed dark turns light (o shows the original). Rewrite colours per element if that bites.
+  const dark = !asIs && matchMedia("(prefers-color-scheme: dark)").matches;
+  frame.classList.toggle("inverted", dark);
   frame.srcdoc = `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-${frameToken}'; style-src 'unsafe-inline'; font-src data:; ${img}">${relay}
-<style>:root{color-scheme:only light !important}body{background:#fff;font:14px/1.5 -apple-system,system-ui,sans-serif;color:#1b1b1f;margin:16px 0;overflow-wrap:anywhere}img{max-width:100%;height:auto}</style>${html}`;
+<style>:root{color-scheme:only light !important}body{background:#fff;font:14px/1.5 -apple-system,system-ui,sans-serif;color:#1b1b1f;margin:16px 0;overflow-wrap:anywhere}img{max-width:100%;height:auto}${dark ? "img,video{filter:invert(1) hue-rotate(180deg)}" : ""}</style>${html}`;
   reader.hidden = false;
   list.hidden = true;
   empty.hidden = true;
@@ -854,6 +870,7 @@ const commands: Command[] = [
   { name: "Update Zero and restart", keys: "", run: () => void installUpdate() },
   { name: "Go to top", keys: "g g", run: () => move(-rows.length) },
   { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
+  { name: "Show mail in its original colours / dark (toggle)", keys: "o", run: () => { asIs = !asIs; localStorage.setItem("mailAsIs", asIs ? "1" : "0"); if (open) void openMessage(); } },
   { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
   { name: "Add account", keys: "", run: showSetup },
   { name: "Edit signature", keys: "", run: editSignature },

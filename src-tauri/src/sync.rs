@@ -22,6 +22,7 @@ type Stream = TcpStream;
 type Session = async_imap::Session<Stream>;
 
 const CHUNK: u32 = 500; // headers per round trip
+const PREVIEW: u32 = 48_000; // bytes of a heavy message fetched first, to show its text at once
 const BODY_MAX: u32 = 1_000_000; // bigger bodies are fetched only when opened
 const HEADERS: &str =
     "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO LIST-UNSUBSCRIBE)])";
@@ -187,6 +188,18 @@ impl Hub {
             for id in wanted {
                 if let Ok((_, folder, uid)) = self.db(|c| db::locate(c, id)) {
                     s.select(&folder).await?;
+                    // A heavy message (attachments) shows its text first: the opening stretch holds the headers and,
+                    // nearly always, the text part. html stays NULL, which tells the reader the rest is on its way.
+                    if self.db(|c| db::size(c, id))? > PREVIEW * 3 {
+                        let part: Vec<_> = s.uid_fetch(uid.to_string(), format!("(UID BODY.PEEK[]<0.{PREVIEW}>)")).await?.try_collect().await?;
+                        if let Some(raw) = part.first().and_then(|f| f.body()) {
+                            let b = db::Body { html: None, attachments: String::new(), ..parse_body(raw) };
+                            if !b.text.trim().is_empty() {
+                                self.db(|c| db::set_body(c, id, &b))?;
+                                self.changed();
+                            }
+                        }
+                    }
                     fetch_bodies(self, &mut s, &[(id, uid)]).await?;
                     self.changed();
                 }
@@ -429,7 +442,7 @@ async fn fetch_bodies(hub: &Hub, s: &mut Session, items: &[(i64, u32)]) -> Resul
     // Anything the server did not return (expunged meanwhile) gets an empty body so we stop asking.
     for (id, uid) in items {
         if !fetched.iter().any(|f| f.uid == Some(*uid)) {
-            hub.db(|c| db::set_body(c, *id, &db::Body::default()))?;
+            hub.db(|c| db::set_body(c, *id, &db::Body { html: Some(String::new()), ..Default::default() }))?;
         }
     }
     Ok(())
@@ -511,6 +524,14 @@ pub fn parse_header(uid: u32, size: u32, seen: bool, flagged: bool, fallback_dat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_opening_stretch_of_a_heavy_message_already_holds_its_text() {
+        let file = "QUJD".repeat(60_000); // a 240 KB attachment after a short text part
+        let raw = format!("From: a@x.com\r\nTo: b@y.com\r\nCc: c@z.io\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHola Fer, te comparto el archivo.\r\n--b1\r\nContent-Type: application/pdf; name=\"f.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{file}\r\n--b1--\r\n");
+        let b = parse_body(&raw.as_bytes()[..PREVIEW as usize]);
+        assert_eq!((b.text.trim(), b.cc.as_str()), ("Hola Fer, te comparto el archivo.", "c@z.io"));
+    }
 
     #[test]
     fn headers_decode_and_thread_by_root() {

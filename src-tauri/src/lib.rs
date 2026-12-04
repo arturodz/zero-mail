@@ -52,6 +52,40 @@ fn message(hub: State<'_, Arc<Hub>>, id: i64) -> Cmd<db::Full> {
     Ok(m)
 }
 
+/// Running on battery? Asked at most once a minute.
+// ponytail: asks pmset (macOS) or /sys (Linux) rather than linking a power API; unknown counts as plugged in.
+fn on_battery() -> bool {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, v)) = *last {
+        if at.elapsed().as_secs() < 60 {
+            return v;
+        }
+    }
+    let v = if cfg!(target_os = "macos") {
+        std::process::Command::new("pmset").args(["-g", "ps"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("Battery Power"))
+    } else {
+        std::fs::read_to_string("/sys/class/power_supply/AC/online").is_ok_and(|s| s.trim() == "0")
+    };
+    *last = Some((std::time::Instant::now(), v));
+    v
+}
+
+/// Fetch bodies ahead of time for messages you are about to open (the one under the cursor in a search).
+/// Only when plugged in: each fetch wakes the radio for mail you may never open.
+#[tauri::command]
+fn prefetch(hub: State<'_, Arc<Hub>>, ids: Vec<i64>) -> Cmd<()> {
+    if on_battery() {
+        return Ok(());
+    }
+    for id in ids {
+        if let Some(account) = hub.read(|c| db::needs_body(c, id, 1_000_000)).map_err(e)? {
+            hub.want(account, id);
+        }
+    }
+    Ok(())
+}
+
 /// Apply an action to whole threads (given one message id per thread). Instant locally, queued for the server.
 #[tauri::command]
 fn act(hub: State<'_, Arc<Hub>>, ids: Vec<i64>, action: String) -> Cmd<()> {
@@ -249,7 +283,7 @@ pub fn run() {
             app.manage(hub);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, snooze, send_mail, set_signature, set_icon, contacts, save_attachments, undo, jobs, clear_job, update])
+        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, snooze, send_mail, set_signature, set_icon, contacts, save_attachments, undo, jobs, clear_job, update, prefetch])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

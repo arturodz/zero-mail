@@ -536,6 +536,15 @@ pub fn contacts(c: &Connection, q: &str, limit: u32) -> Result<Vec<(String, Stri
 }
 
 /// (account_id, folder name, uid) for a message.
+pub fn size(c: &Connection, id: i64) -> Result<u32> {
+    Ok(c.query_row("SELECT size FROM messages WHERE id=?", [id], |r| r.get(0))?)
+}
+
+/// The account to fetch a message's body through, if it has none yet and is small enough to fetch unasked.
+pub fn needs_body(c: &Connection, id: i64, max_size: u32) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT account_id FROM messages WHERE id=? AND body_text IS NULL AND size<=?", params![id, max_size], |r| r.get(0)).optional()?)
+}
+
 pub fn locate(c: &Connection, id: i64) -> Result<(i64, String, u32)> {
     Ok(c.query_row("SELECT m.account_id,f.name,m.uid FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?", [id], |r| {
         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
