@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+- The empty-section banner stays centred: a long status message no longer pushes the layout sideways.
+- When a status message and the key hints do not both fit, the message takes the line and the hints return when it clears.
+
 ## 0.1.2
 
 - A slow message can no longer reappear after you have moved on: pressing `j` or `Esc` while one is loading now wins.

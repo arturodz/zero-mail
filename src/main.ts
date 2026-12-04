@@ -530,9 +530,12 @@ function renderStatus() {
 
 let toastTimer = 0;
 function toast(text: string) {
+  const line = $("toast").parentElement!;
   $("toast").textContent = text;
+  line.classList.remove("tight");
+  line.classList.toggle("tight", line.scrollWidth > line.clientWidth); // no room for both: the message wins over the key hints
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("toast").textContent = ""), 6000);
+  toastTimer = setTimeout(() => { $("toast").textContent = ""; line.classList.remove("tight"); }, 6000);
 }
 
 function showSetup() {

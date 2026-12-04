@@ -48,7 +48,7 @@
 
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { display: grid; grid-template-rows: var(--bar) 1fr auto; background: var(--bg); color: var(--fg); overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none; caret-color: var(--green); }
+body { display: grid; grid-template-columns: minmax(0, 1fr); /* a long status line must never widen the page */ grid-template-rows: var(--bar) 1fr auto; background: var(--bg); color: var(--fg); overflow: hidden; cursor: default; user-select: none; -webkit-user-select: none; caret-color: var(--green); }
 [hidden] { display: none !important; }
 ::selection { background: color-mix(in oklch, var(--blue) 35%, transparent); }
 :focus-visible { outline: 1px solid var(--view); outline-offset: 1px; }
@@ -158,12 +158,13 @@ body.dropping main::after { content: "drop to attach"; position: absolute; inset
 #setup-error { color: var(--red) !important; min-height: 1.45em; }
 
 /* ---------- status line: mode block, then what is happening, then hints ---------- */
-footer { display: flex; align-items: stretch; gap: 2ch; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; }
+footer { display: flex; align-items: stretch; gap: 2ch; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; overflow: hidden; }
 footer > * { padding: 4px 0; }
 #mode { padding: 4px 1ch; background: var(--view); color: var(--bg); font-weight: 700; text-transform: uppercase; }
 #status { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 #status .bad { color: var(--red); }
-#toast { color: var(--fg); }
+#toast { color: var(--fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+footer.tight #hint { display: none; } /* a message that needs the room gets the whole line; the keys return when it goes */
 #hint { padding-right: 1.5ch; }
 #hint kbd { font: inherit; color: var(--view); margin-left: 2ch; margin-right: 0.5ch; }
 

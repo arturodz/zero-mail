@@ -351,6 +351,15 @@ await page.keyboard.press("Meta+k"); await page.keyboard.type("update zero"); aw
 await page.waitForFunction(() => window.calls.some((c) => c[0] === "update" && c[1].install));
 step("a new release shows as a line in the status bar; it installs only when asked");
 
+// A long message in a narrow window takes the status line from the key hints; nothing gets wider than the window.
+await page.setViewportSize({ width: 700, height: 700 });
+await page.keyboard.press("Meta+k"); await page.keyboard.type("check for updates"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => document.querySelector("footer").classList.contains("tight"));
+assert.ok(await page.locator("#hint").isHidden());
+assert.equal(await page.evaluate(() => document.querySelector("main").clientWidth), 700);
+await page.setViewportSize({ width: 1100, height: 700 });
+step("a long status message replaces the key hints instead of pushing the layout");
+
 assert.deepEqual(errors.filter((e) => !/Content Security Policy|Content-Security-Policy|t\.co|sandboxed/.test(e)), []);
 console.log("UI smoke test passed");
 await browser.close();
