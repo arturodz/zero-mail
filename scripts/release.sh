@@ -67,7 +67,9 @@ mkdir $R/dmg && ditto $APP $R/dmg/Zero.app && ln -s /Applications $R/dmg/Applica
 hdiutil create -quiet -volname Zero -srcfolder $R/dmg -format UDZO $R/Zero.dmg
 
 # The update: the same app, packed and signed with the update key that the installed copies trust.
-tar -czf $R/Zero.app.tar.gz -C $R/notarized Zero.app
+# No extended attributes: macOS tar would add "._" companion files, which the updater refuses to unpack.
+COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf $R/Zero.app.tar.gz -C $R/notarized Zero.app
+! tar -tzf $R/Zero.app.tar.gz | grep -q '/\._\|^\._'
 npm run -s tauri signer sign -- -f ~/.tauri/zero.key -p "" $R/Zero.app.tar.gz >/dev/null
 SIG=$(cat $R/Zero.app.tar.gz.sig)
 URL=https://github.com/$REPO/releases/download/v$V/Zero.app.tar.gz
