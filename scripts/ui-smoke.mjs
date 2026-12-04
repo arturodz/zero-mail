@@ -18,6 +18,7 @@ await page.addInitScript(() => {
     unregisterCallback: () => {},
     invoke: async (cmd, args) => {
       window.calls.push([cmd, args]);
+      if (cmd === "send_mail" && window.failSend) { window.failSend = false; await new Promise((r) => (window.releaseSend = r)); throw "server said no"; }
       if (cmd === "set_signature") { window.signature = args.text; return null; }
       if (cmd === "accounts") return [{ id: 1, email: "a@x.com", name: "A", signature: window.signature ?? "" }, { id: 2, email: "b@y.com", name: "B", signature: "" }];
       if (cmd === "inbox") return rows;
@@ -40,13 +41,16 @@ const cursorIs = (t) => page.waitForFunction((t) => document.querySelector(".row
 const subjectIs = (t) => page.waitForFunction((t) => document.querySelector("#r-subject").textContent === t, t, { timeout: 5000 });
 const acts = () => page.evaluate(() => window.calls.filter((c) => c[0] === "act").map((c) => [c[1].action, c[1].ids]));
 const step = (name) => console.log("ok:", name);
+// A send leaves 6 seconds after cmd+enter (the undo window): wait for the next one to actually go out.
+let sends = 0;
+const lastSend = async () => { await page.waitForFunction((n) => window.calls.filter((c) => c[0] === "send_mail").length > n, sends, { timeout: 10000 }); sends++; return page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").at(-1)[1]); };
 
 // Virtualized: 5000 conversations, only a screenful in the DOM.
 assert.ok((await page.$$(".row")).length < 60);
 assert.equal(await cursorText(), "Subject 1");
-assert.equal(await page.$$eval("#tabs button", (b) => b.length), 3);
-assert.deepEqual(await page.$$eval("#views button", (b) => b.map((x) => x.dataset.view + ":" + x.getAttribute("aria-current"))), ["important:false", "inbox:true", "notify:false", "news:false", "new:false"]);
-step("list renders virtualized, with account tabs");
+assert.equal(await page.$$eval("#tabs button", (b) => b.length), 0); // unified: no per-account tabs
+assert.deepEqual(await page.$$eval("#views button", (b) => b.map((x) => x.dataset.view + ":" + x.getAttribute("aria-current"))), ["important:false", "inbox:true", "notify:false", "news:false", "new:false", "later:false"]);
+step("list renders virtualized, unified across accounts");
 
 await page.keyboard.press("j"); await page.keyboard.press("j"); await page.keyboard.press("k");
 assert.equal(await cursorText(), "Subject 2");
@@ -153,7 +157,7 @@ assert.equal(await page.evaluate(() => document.body.classList.contains("droppin
 await page.click('[name="to"]'); await page.keyboard.type("x@y.z");
 await page.keyboard.press("Meta+Enter");
 await page.waitForSelector("#compose", { state: "hidden" });
-assert.deepEqual(await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").at(-1)[1].files), [{ name: "notes.txt", data: "aGVsbG8=" }]);
+assert.deepEqual((await lastSend()).files, [{ name: "notes.txt", data: "aGVsbG8=" }]);
 step("drag and drop: a dropped file starts a draft and is sent as an attachment");
 
 // Compose: autocomplete a recipient, type, send. Keys typed in a draft are text, never commands.
@@ -173,7 +177,7 @@ await page.waitForFunction(() => /esc again/.test(document.querySelector("#toast
 assert.equal(await page.isVisible("#compose"), true);
 await page.keyboard.press("Meta+Enter");
 await page.waitForSelector("#compose", { state: "hidden" });
-const sent = await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").at(-1)[1]);
+const sent = await lastSend();
 assert.deepEqual([sent.to, sent.subject, sent.body, sent.replyTo, sent.account], ["Ana Torres <ana@friend.org>, ", "hello e j #", "body text", null, 1]);
 assert.equal((await acts()).length, actsBefore);
 step("compose: autocomplete, typing is text, guarded discard, cmd+enter sends");
@@ -190,15 +194,108 @@ assert.match(await page.inputValue('[name="body"]'), /wrote:\n> hi$/);
 await page.keyboard.type("ok");
 await page.keyboard.press("Meta+Enter");
 await page.waitForSelector("#compose", { state: "hidden" });
-const re = await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").at(-1)[1]);
+const re = await lastSend();
 assert.ok(re.body.startsWith("ok\n\nOn ") && typeof re.replyTo === "number" && /@outbound\.io>?$/.test(re.to));
 await page.keyboard.press("Escape");
 await page.waitForSelector("#reader", { state: "hidden" });
 step("reply all: recipients, quote, threading");
 
+// Sending never holds the window: the draft closes at once, and a failed send hands it back intact.
+await page.evaluate(() => { window.failSend = true; });
+await page.keyboard.press("c");
+await page.waitForSelector("#compose:not([hidden])");
+await page.keyboard.type("an"); await page.waitForSelector("#c-suggest li"); await page.keyboard.press("Enter");
+await page.fill('[name="body"]', "slow one");
+await page.keyboard.press("Meta+Enter");
+await page.waitForSelector("#compose", { state: "hidden" });
+assert.match(await page.textContent("#status"), /sending/);
+await page.keyboard.press("j"); // the list answers while the send is still out
+await page.waitForFunction(() => window.releaseSend, null, { timeout: 10000 });
+await page.evaluate(() => window.releaseSend());
+await page.waitForSelector("#compose:not([hidden])");
+assert.match(await page.textContent("#toast"), /not sent: server said no/);
+assert.deepEqual([await page.inputValue('[name="to"]'), await page.inputValue('[name="body"]')], ["Ana Torres <ana@friend.org>, ", "slow one"]);
+assert.equal(await page.textContent("#status"), "");
+await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+await page.waitForSelector("#compose", { state: "hidden" });
+step("send runs in the background; a failed send reopens the draft");
+
+// z inside the undo window: nothing is sent and the draft is back.
+const sendsBefore = await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").length);
+await page.keyboard.press("c");
+await page.waitForSelector("#compose:not([hidden])");
+await page.keyboard.type("an"); await page.waitForSelector("#c-suggest li"); await page.keyboard.press("Enter");
+await page.fill('[name="body"]', "too hasty");
+await page.keyboard.press("Meta+Enter");
+await page.waitForSelector("#compose", { state: "hidden" });
+assert.match(await page.textContent("#toast"), /z to undo/);
+await page.keyboard.press("e"); // reply-then-archive: the send still has first claim on z
+await page.keyboard.press("z");
+await page.waitForSelector("#compose:not([hidden])");
+assert.equal(await page.inputValue('[name="body"]'), "too hasty");
+await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
+await page.waitForSelector("#compose", { state: "hidden" });
+await page.waitForTimeout(6500);
+assert.equal(await page.evaluate(() => window.calls.filter((c) => c[0] === "send_mail").length), sendsBefore);
+assert.equal(await page.textContent("#status"), "");
+step("z within 6 seconds calls a send back");
+
+// Two accounts: every row says whose it is, an account gets an icon, and new mail starts from the default you pick.
+assert.equal(await page.$$eval(".row .acct", (b) => b.length), await page.$$eval(".row", (b) => b.length));
+await page.keyboard.press("Meta+k"); await page.keyboard.type("account icon"); await page.keyboard.press("Enter");
+await page.keyboard.type("b@y"); await page.keyboard.press("Enter");
+await page.keyboard.type("work"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => window.calls.some((c) => c[0] === "set_icon"));
+assert.deepEqual(await page.evaluate(() => window.calls.find((c) => c[0] === "set_icon")[1]), { account: 2, icon: "◆" });
+await page.waitForSelector("#palette:not([open])", { state: "attached" });
+await page.keyboard.press("Meta+k"); await page.keyboard.type("default account"); await page.keyboard.press("Enter");
+await page.keyboard.type("b@y"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => /written from b@y\.com/.test(document.querySelector("#toast").textContent));
+await page.keyboard.press("c");
+await page.waitForSelector("#compose:not([hidden])");
+assert.equal(await page.inputValue('[name="from"]'), "2");
+await page.keyboard.press("Meta+Shift+f");
+assert.equal(await page.inputValue('[name="from"]'), "1");
+await page.keyboard.press("Escape");
+await page.waitForSelector("#compose", { state: "hidden" });
+step("accounts: icon on every row, icon picker, default account for new mail, cmd+shift+f switches sender");
+
+// Remind me: h asks when, the conversation leaves until then, z brings it back. The clock is pinned to Thu Dec 3 2026, 10:00.
+await page.clock.setFixedTime(new Date(2026, 11, 3, 10, 0));
+await page.keyboard.press("h");
+await page.waitForSelector("#palette[open]");
+assert.deepEqual(await page.$$eval("#p-list li", (l) => l.map((x) => x.firstChild.textContent)), ["Later today", "Tonight", "Tomorrow", "This weekend", "Next week", "Next month"]);
+const fmt = (ms) => page.evaluate((ms) => new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ms), ms);
+for (const [text, ...ymdhm] of [["2h", 2026, 11, 3, 12, 0], ["tomorrow 3pm", 2026, 11, 4, 15, 0], ["fri", 2026, 11, 4, 8, 0], ["thursday", 2026, 11, 10, 8, 0], ["next week", 2026, 11, 7, 8, 0], ["weekend", 2026, 11, 5, 8, 0],
+  ["dec 12 9:30", 2026, 11, 12, 9, 30], ["9am", 2026, 11, 4, 9, 0], ["3d", 2026, 11, 6, 8, 0], ["jan 5", 2027, 0, 5, 8, 0], ["in 2 weeks at noon", 2026, 11, 17, 12, 0], ["tonight", 2026, 11, 3, 19, 0]]) {
+  await page.fill("#p-input", text);
+  assert.equal(await page.textContent("#p-list li kbd"), await fmt(new Date(...ymdhm).getTime()), text);
+}
+for (const text of ["blah", "5", "today", "tomorrow blah"]) {
+  await page.fill("#p-input", text);
+  assert.match(await page.textContent("#p-list li"), /^try:/, text);
+}
+const snoozed = await cursorText();
+await page.fill("#p-input", "tomorrow 3pm");
+await page.keyboard.press("Enter");
+await page.waitForFunction((t) => document.querySelector(".row.cursor .subject")?.textContent !== t, snoozed);
+const snoozes = () => page.evaluate(() => window.calls.filter((c) => c[0] === "snooze").map((c) => c[1]));
+assert.deepEqual((await snoozes()).map((c) => [c.ids.length, c.until]), [[1, new Date(2026, 11, 4, 15, 0).getTime() / 1000]]);
+assert.match(await page.textContent("#toast"), /z to undo/);
+await page.keyboard.press("z");
+await page.waitForFunction(() => /back in the inbox/.test(document.querySelector("#toast").textContent));
+assert.equal((await snoozes()).at(-1).until, 0);
+await page.keyboard.press("g"); await page.keyboard.press("h");
+await page.waitForFunction(() => document.querySelector('#views [data-view="later"]').getAttribute("aria-current") === "true");
+await page.keyboard.press("g"); await page.keyboard.press("i");
+step("h: reads times, snoozes, z brings it back, g h shows what is waiting");
+
 await page.keyboard.press("Meta+2");
 await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at(-1)[1].account === 2);
-step("cmd+2 switches account");
+assert.match(await page.textContent("#tabs button"), /only b@y\.com/);
+await page.keyboard.press("Meta+0");
+await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at(-1)[1].account === null && !document.querySelector("#tabs button"));
+step("cmd+2 narrows to one account and says so; cmd+0 is the unified inbox again");
 
 assert.deepEqual(errors.filter((e) => !/Content Security Policy|Content-Security-Policy|t\.co|sandboxed/.test(e)), []);
 console.log("UI smoke test passed");

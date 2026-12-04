@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS messages(
   attachments TEXT NOT NULL DEFAULT '',                                -- JSON [[name, bytes], ...], same
 
   hidden INTEGER NOT NULL DEFAULT 0,                   -- 1 while a move op is pending (optimistic UI)
+  snooze INTEGER NOT NULL DEFAULT 0,                   -- remind me: out of every view until this time, then back on top
   UNIQUE(folder_id, uid));
 CREATE INDEX IF NOT EXISTS messages_list ON messages(folder_id, hidden, date DESC);
 CREATE INDEX IF NOT EXISTS messages_from ON messages(from_addr);
@@ -64,6 +65,8 @@ pub struct Account {
     pub username: String,
     /// Appended to new drafts from this account.
     pub signature: String,
+    /// One character shown wherever this account's mail appears ('' = the default for its position).
+    pub icon: String,
 }
 
 #[derive(Serialize)]
@@ -83,6 +86,8 @@ pub struct Row {
     /// Sender is marked important.
     pub important: bool,
     pub count: i64,
+    /// When this conversation was asked to come back (0 = never snoozed). Past = it is a reminder now.
+    pub snooze: i64,
 }
 
 #[derive(Serialize)]
@@ -162,10 +167,13 @@ pub fn open(path: &str) -> Result<Connection> {
     let c = Connection::open(path)?;
     c.execute_batch(SCHEMA)?;
     // Databases created before a column existed get it added.
-    for (table, col) in [("messages", "cc_addrs"), ("messages", "reply_to"), ("messages", "attachments"), ("accounts", "signature")] {
+    for (table, col) in [("messages", "cc_addrs"), ("messages", "reply_to"), ("messages", "attachments"), ("accounts", "signature"), ("accounts", "icon")] {
         if c.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", [table, col], |r| r.get::<_, i64>(0))? == 0 {
             c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
         }
+    }
+    if c.query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='snooze'", [], |r| r.get::<_, i64>(0))? == 0 {
+        c.execute_batch("ALTER TABLE messages ADD COLUMN snooze INTEGER NOT NULL DEFAULT 0")?;
     }
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mut c = c;
@@ -205,10 +213,10 @@ pub fn open_reader(path: &str) -> Result<Connection> {
 }
 
 pub fn accounts(c: &Connection) -> Result<Vec<Account>> {
-    let mut s = c.prepare("SELECT id,email,name,host,port,username,signature FROM accounts ORDER BY id")?;
+    let mut s = c.prepare("SELECT id,email,name,host,port,username,signature,icon FROM accounts ORDER BY id")?;
     let r = s
         .query_map([], |r| {
-            Ok(Account { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, host: r.get(3)?, port: r.get(4)?, username: r.get(5)?, signature: r.get(6)? })
+            Ok(Account { id: r.get(0)?, email: r.get(1)?, name: r.get(2)?, host: r.get(3)?, port: r.get(4)?, username: r.get(5)?, signature: r.get(6)?, icon: r.get(7)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(r)
@@ -221,6 +229,12 @@ pub fn add_account(c: &Connection, email: &str, name: &str, host: &str, port: u1
         params![email, name, host, port, username],
     )?;
     Ok(accounts(c)?.into_iter().find(|a| a.email == email).unwrap())
+}
+
+pub fn set_icon(c: &Connection, account: i64, icon: &str) -> Result<()> {
+    anyhow::ensure!(icon.chars().count() <= 2, "an icon is a single character");
+    c.execute("UPDATE accounts SET icon=? WHERE id=?", params![icon, account])?;
+    Ok(())
 }
 
 pub fn set_signature(c: &Connection, account: i64, text: &str) -> Result<()> {
@@ -367,6 +381,7 @@ fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
         fresh: r.get(10)?,
         important: r.get(11)?,
         count,
+        snooze: 0,
     })
 }
 
@@ -375,24 +390,56 @@ fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
 /// Every message is in exactly one view, decided by its sender's verdict:
 /// "important", "inbox" (accepted senders: the catch-all), "notify", "news" (reference), "new" (never screened:
 /// quarantined until you decide). "all" ignores verdicts.
+/// A snoozed conversation is in none of them until its time comes (or a new message arrives in it); meanwhile it
+/// is in "later". Once back it sorts by its reminder time, so it lands on top.
+// ponytail: snooze lives only in this database: the mail stays in the server's inbox, so other clients still show
+// it, and a rebuilt database forgets the reminder (the mail simply reappears). Move to a server folder if that bites.
 pub fn inbox(c: &Connection, account: Option<i64>, view: &str) -> Result<Vec<Row>> {
+    inbox_at(c, account, view, now())
+}
+
+pub fn inbox_at(c: &Connection, account: Option<i64>, view: &str, now: i64) -> Result<Vec<Row>> {
     // With exactly one MIN/MAX aggregate, SQLite takes the bare columns from that row: the thread's newest message.
     let sql = format!(
-        "SELECT {ROW}, {VERDICT} IS NULL, IFNULL({VERDICT}='important',0), COUNT(*), MAX(m.date), SUM(m.seen)=COUNT(*)
+        "SELECT {ROW}, {VERDICT} IS NULL, IFNULL({VERDICT}='important',0), COUNT(*), MAX(m.date), SUM(m.seen)=COUNT(*), m.snooze
          FROM folders f CROSS JOIN messages m ON m.folder_id=f.id -- CROSS JOIN pins the order: inbox rows only, never a scan of all mail
          WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)
-           AND CASE ?2 WHEN 'all' THEN 1 WHEN 'new' THEN {VERDICT} IS NULL WHEN 'inbox' THEN IFNULL({VERDICT}='allow',0) ELSE IFNULL({VERDICT}=?2,0) END
-         GROUP BY m.account_id, m.thread_key ORDER BY MAX(m.date) DESC, m.id DESC"
+           AND CASE ?2 WHEN 'all' THEN 1 WHEN 'later' THEN 1 WHEN 'new' THEN {VERDICT} IS NULL WHEN 'inbox' THEN IFNULL({VERDICT}='allow',0) ELSE IFNULL({VERDICT}=?2,0) END
+         GROUP BY m.account_id, m.thread_key HAVING (SUM(m.snooze<=?3)=0) = (?2='later') -- hidden only while every message is snoozed
+         ORDER BY MAX(m.date) DESC, m.id DESC"
     );
     let mut s = c.prepare(&sql)?;
-    let r = s
-        .query_map(params![account, view], |r| {
+    let mut r: Vec<Row> = s
+        .query_map(params![account, view, now], |r| {
             let mut x = row(r, r.get(12)?)?;
             x.seen = r.get(14)?; // thread is unread if any message is
+            x.snooze = r.get(15)?; // the newest message's: a reply that arrived since has none, and wins
             Ok(x)
         })?
         .collect::<rusqlite::Result<_>>()?;
+    // Stable, so rows that were never snoozed keep the order above.
+    if view == "later" {
+        r.sort_by_key(|x| x.snooze); // soonest reminder first
+    } else {
+        r.sort_by_key(|x| std::cmp::Reverse(x.date.max(x.snooze)));
+    }
     Ok(r)
+}
+
+/// "Remind me": hide whole threads (one message id each) until `until`; 0 brings them straight back.
+pub fn snooze(c: &mut Connection, ids: &[i64], until: i64) -> Result<()> {
+    let all = expand_threads(c, ids)?;
+    let tx = c.transaction()?;
+    for id in all {
+        tx.execute("UPDATE messages SET snooze=? WHERE id=?", [until, id])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// When the next snoozed conversation comes back, if any is waiting.
+pub fn next_wake(c: &Connection) -> Result<Option<i64>> {
+    Ok(c.query_row("SELECT MIN(m.snooze) FROM folders f CROSS JOIN messages m ON m.folder_id=f.id WHERE f.role='inbox' AND m.hidden=0 AND m.snooze>?", [now()], |r| r.get(0))?)
 }
 
 /// A cheap summary of everything the list shows for an account. If it is unchanged after a sync pass,
@@ -412,9 +459,9 @@ pub fn view_counts(c: &Connection, account: Option<i64>) -> Result<std::collecti
     let sql = format!(
         "SELECT CASE IFNULL({VERDICT},'new') WHEN 'allow' THEN 'inbox' ELSE IFNULL({VERDICT},'new') END, COUNT(DISTINCT m.account_id||'/'||m.thread_key)
          FROM folders f CROSS JOIN messages m ON m.folder_id=f.id
-         WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1) GROUP BY 1"
+         WHERE f.role='inbox' AND m.hidden=0 AND m.snooze<=?2 AND (?1 IS NULL OR m.account_id=?1) GROUP BY 1"
     );
-    let r = c.prepare(&sql)?.query_map([account], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let r = c.prepare(&sql)?.query_map(params![account, now()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     Ok(r)
 }
 
@@ -722,6 +769,29 @@ mod tests {
         let c = db();
         let rows = inbox(&c, None, "all").unwrap();
         assert_eq!(rows.iter().map(|r| (r.subject.as_str(), r.count)).collect::<Vec<_>>(), [("Re: Quick question", 2), ("Invoice", 1)]);
+    }
+
+    #[test]
+    fn snoozed_threads_hide_then_return_on_top() {
+        let mut c = db();
+        let subjects = |c: &Connection, view, now| inbox_at(c, None, view, now).unwrap().into_iter().map(|r| r.subject).collect::<Vec<_>>();
+        let invoice = inbox(&c, None, "all").unwrap()[1].id;
+        snooze(&mut c, &[invoice], 100).unwrap();
+        assert_eq!(subjects(&c, "all", 50), ["Re: Quick question"]);
+        assert_eq!(subjects(&c, "later", 50), ["Invoice"]);
+        assert_eq!(subjects(&c, "all", 100), ["Invoice", "Re: Quick question"]); // due: back, above newer mail
+        assert!(subjects(&c, "later", 100).is_empty());
+        // A whole thread snoozes together, and a reply arriving meanwhile brings it back early.
+        let thread = inbox_at(&c, None, "all", 100).unwrap()[1].id;
+        snooze(&mut c, &[thread], 500).unwrap();
+        assert_eq!(subjects(&c, "all", 200), ["Invoice"]);
+        let (inbox_id, ..) = folder(&c, 1, "INBOX", "inbox").unwrap();
+        let reply = Header { uid: 9, subject: "Re: Re: Quick question".into(), thread_key: "t1".into(), message_id: "m9".into(), from_addr: "bot@cold.io".into(), date: 150, ..Default::default() };
+        insert_headers(&mut c, 1, inbox_id, "me@x.com", &[reply]).unwrap();
+        assert_eq!(subjects(&c, "all", 200), ["Re: Re: Quick question", "Invoice"]);
+        snooze(&mut c, &[invoice], 0).unwrap(); // cancelled: sorts by its own date again
+        assert_eq!(subjects(&c, "all", 200), ["Re: Re: Quick question", "Invoice"]);
+        assert_eq!(inbox_at(&c, None, "all", 200).unwrap()[1].snooze, 0);
     }
 
     #[test]

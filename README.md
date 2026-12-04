@@ -29,22 +29,25 @@ Add an account with its IMAP password; for Gmail and Google Workspace that is an
 | `j` `k` | next / previous conversation |
 | `Enter` `Esc` | open / back |
 | `e` `#` | done (archive) / trash |
+| `h` | remind me later: `2h`, `tomorrow 3pm`, `fri`, `dec 12` (in *later*: change the time, or `now`) |
 | `c` `r` `R` `f` | compose / reply / reply all / forward |
-| `⌘Enter` `⌘⇧A` | send / attach a file (in a draft) |
+| `⌘Enter` `⌘⇧A` | send (in the background; `z` within 6 seconds calls it back) / attach a file (in a draft) |
 | `d` | save attachments to Downloads |
 | `/` | search everything |
 | `x` `⌘A` `z` | select / select all / undo (6 seconds) |
 | `u` `s` `i` | toggle read / star / load images for this sender |
 | `b` `!` | block sender (to Trash) / block and report (to Spam) |
 | `p` `n` `l` `a` | sender is important / a notification / reference / back to normal |
-| `g i` `g n` `g l` `g s` | inbox / notifications / reference / new senders |
-| `⌘1`…`⌘9` | switch account (`⌘0` all) |
+| `g i` `g p` `g n` `g l` `g s` `g h` | inbox / important / notifications / reference / new senders / later |
+| `⌘1`…`⌘9` | show only one account (`⌘0` back to the unified inbox) |
+| `⌘⇧F` | send from the next account (in a draft) |
 
 ## How it works
 
 - **Local first.** Everything on screen comes from SQLite; the network only fills it in. Actions apply instantly and go through a durable queue (`jobs`/`ops`), so bulk actions survive a restart and report progress.
 - **One IMAP connection per account**, asleep in IDLE until the server pushes. No polling.
 - **Senders, not messages, get sorted.** A verdict per address or domain (`senders` table) decides whether mail is blocked, filed as notification or reference, or floated as important.
+- **Reminders are local.** A snoozed conversation is hidden here until its time (or until someone replies), then returns on top marked `R`. It never leaves the server's inbox, so other mail apps still show it.
 - **Mail is untrusted.** Messages render in a sandboxed frame with their own origin; a content security policy allows one script (a relay for keys and link clicks) and no remote loads until you ask.
 
 ## Test

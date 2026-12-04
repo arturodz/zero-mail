@@ -103,8 +103,8 @@ async fn send_mail(hub: State<'_, Arc<Hub>>, account: i64, to: String, cc: Strin
     }
     let password = sync::password(&a.email).map_err(e)?;
     let raw = send::send(&a, &password, send::Draft { to, cc, bcc, subject, body, reply, files: decoded }).await.map_err(e)?;
-    // Gmail files sent mail itself; other servers need the copy put in Sent. The mail is already out, so a failure here is not an error to the sender.
-    if !a.host.ends_with("gmail.com") {
+    // Gmail and Zoho file sent mail themselves; other servers need the copy put in Sent. The mail is already out, so a failure here is not an error to the sender.
+    if !a.host.ends_with("gmail.com") && !a.host.contains(".zoho.") {
         if let Ok(Some(sent)) = hub.read(|c| db::folder_by_role(c, a.id, "sent")) {
             if let Ok(mut s) = sync::connect(&a.host, a.port, &a.username, &password).await {
                 let _ = s.append(&sent, Some("(\\Seen)"), None, &raw).await;
@@ -120,6 +120,12 @@ async fn send_mail(hub: State<'_, Arc<Hub>>, account: i64, to: String, cc: Strin
 #[tauri::command]
 fn set_signature(hub: State<'_, Arc<Hub>>, account: i64, text: String) -> Cmd<()> {
     hub.db(|c| db::set_signature(c, account, &text)).map_err(e)
+}
+
+/// Set the character that marks an account's mail in the list.
+#[tauri::command]
+fn set_icon(hub: State<'_, Arc<Hub>>, account: i64, icon: String) -> Cmd<()> {
+    hub.db(|c| db::set_icon(c, account, &icon)).map_err(e)
 }
 
 /// Recipient suggestions: (name, address).
@@ -139,7 +145,23 @@ fn save_attachments(hub: State<'_, Arc<Hub>>, id: i64, index: Option<u32>) -> Cm
 /// Conversations waiting in each view, keyed by view name.
 #[tauri::command]
 fn counts(hub: State<'_, Arc<Hub>>, account: Option<i64>) -> Cmd<std::collections::HashMap<String, i64>> {
-    hub.read(|c| db::view_counts(c, account)).map_err(e)
+    hub.read(|c| {
+        let mut m = db::view_counts(c, account)?;
+        // Rides along so the window can sleep until the next reminder is due.
+        if let Some(t) = db::next_wake(c)? {
+            m.insert("wake".into(), t);
+        }
+        Ok(m)
+    })
+    .map_err(e)
+}
+
+/// "Remind me": take whole threads out of every view until `until` (unix seconds); 0 brings them back now.
+#[tauri::command]
+fn snooze(hub: State<'_, Arc<Hub>>, ids: Vec<i64>, until: i64) -> Cmd<()> {
+    hub.db(|c| db::snooze(c, &ids, until)).map_err(e)?;
+    hub.changed();
+    Ok(())
 }
 
 /// Domains where blocking everyone would be a disaster.
@@ -209,7 +231,7 @@ pub fn run() {
             app.manage(hub);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, send_mail, set_signature, contacts, save_attachments, undo, jobs, clear_job])
+        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, snooze, send_mail, set_signature, set_icon, contacts, save_attachments, undo, jobs, clear_job])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

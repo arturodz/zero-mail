@@ -13,6 +13,7 @@
   --blue: oklch(0.48 0.15 255);     /* notifications, links */
   --magenta: oklch(0.48 0.17 330);  /* reference */
   --cyan: oklch(0.47 0.09 210);     /* new senders, header keys */
+  --orange: oklch(0.55 0.14 50);    /* reminders */
   --red: oklch(0.5 0.19 25);        /* errors, blocked */
   --view: var(--green);             /* colour of the view you are in; set per view below */
   --bar: 38px;                      /* title bar; the macOS window controls sit inside it */
@@ -32,6 +33,7 @@
     --blue: oklch(0.76 0.12 250);
     --magenta: oklch(0.78 0.14 330);
     --cyan: oklch(0.82 0.1 205);
+    --orange: oklch(0.8 0.13 60);
     --red: oklch(0.74 0.16 25);
   }
 }
@@ -40,6 +42,7 @@
 [data-view="notify"] { --view: var(--blue); }
 [data-view="news"] { --view: var(--magenta); }
 [data-view="new"] { --view: var(--cyan); }
+[data-view="later"] { --view: var(--orange); }
 [data-view="search"], [data-view="compose"] { --view: var(--fg); }
 
 * { box-sizing: border-box; }
@@ -68,8 +71,11 @@ header nav button:focus-visible { outline: 1px solid var(--view); outline-offset
 #views button:not([aria-current="true"])::before, #views button:not([aria-current="true"])::after { content: "\00a0"; }
 #views .n { color: var(--view); }
 #views .n::before { content: ":"; color: var(--dim); }
-#tabs button[aria-current="true"] { color: var(--fg); }
-#tabs button[aria-current="true"]::before { content: "@"; color: var(--dim); }
+#tabs button[aria-current="true"] { color: var(--fg); background: var(--raise); border-radius: 3px; }
+.acct { font-weight: 700; text-align: center; }
+#tabs .acct { margin-right: 1ch; }
+#tabs button:not([aria-current="true"]) .acct { opacity: 0.75; }
+body.multi .row { grid-template-columns: 1ch 1ch 24ch minmax(0, 1fr) 9ch; } /* flag, account, sender, subject, date */
 #search { width: 26ch; padding: 4px 1ch; border: 0; border-radius: 3px; background: var(--raise); color: var(--fg); font: inherit; }
 #search::placeholder, #p-input::placeholder { color: var(--dim); }
 #search::-webkit-search-cancel-button { display: none; }
@@ -88,11 +94,12 @@ main { position: relative; min-height: 0; overflow: hidden; }
 .row.cursor .from, .row.cursor .subject { color: var(--fg); }
 .row.selected { background: color-mix(in oklch, var(--view) 14%, var(--bg)); }
 .row.selected.cursor { background: color-mix(in oklch, var(--view) 22%, var(--bg)); }
-/* Flags, mutt-style: N unread, ! important, * starred, ? new sender, + selected */
+/* Flags, mutt-style: N unread, ! important, * starred, ? new sender, R reminder, + selected */
 .mark { font-weight: 700; text-align: center; }
 .m-unread { color: var(--green); }
 .m-important, .m-star { color: var(--yellow); }
 .m-new { color: var(--cyan); }
+.m-remind { color: var(--orange); }
 .m-sel { color: var(--view); }
 .row .from.f-important { color: var(--yellow); }
 .row .from.f-new { color: var(--cyan); }

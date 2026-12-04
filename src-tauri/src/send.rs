@@ -23,7 +23,8 @@ pub fn smtp_for(imap_host: &str) -> (String, bool) {
     match imap_host {
         "outlook.office365.com" => ("smtp.office365.com".into(), true),
         "imap.mail.me.com" => ("smtp.mail.me.com".into(), true),
-        h => (h.strip_prefix("imap.").map_or(h.to_string(), |rest| format!("smtp.{rest}")), false),
+        // imap.x -> smtp.x, and the variants on it (Zoho's paid imappro.zoho.com -> smtppro.zoho.com).
+        h => (h.strip_prefix("imap").map_or(h.to_string(), |rest| format!("smtp{rest}")), false),
     }
 }
 
@@ -112,7 +113,7 @@ mod tests {
     use mail_parser::{MessageParser, MimeHeaders};
 
     fn account() -> Account {
-        Account { id: 1, email: "me@x.com".into(), name: "Me Díaz".into(), host: "imap.x.com".into(), port: 993, username: "me@x.com".into(), signature: String::new() }
+        Account { id: 1, email: "me@x.com".into(), name: "Me Díaz".into(), host: "imap.x.com".into(), port: 993, username: "me@x.com".into(), signature: String::new(), icon: String::new() }
     }
     fn draft() -> Draft {
         Draft { to: "Ana <ana@y.org>, b@z.io".into(), cc: "c@z.io".into(), bcc: "hidden@z.io".into(), subject: "Re: ¿Café?".into(), body: "sí, mañana\n> ¿café?".into(), reply: Some(("p@x".into(), "root@x".into())), files: vec![("notas año.pdf".into(), b"%PDF-1.4 data".to_vec())] }
@@ -140,6 +141,7 @@ mod tests {
         assert!(bad(|d| d.to = "ana@y.org, not an address".into()).contains("not an address"));
         assert!(bad(|d| { d.to.clear(); d.cc.clear(); d.bcc.clear(); }).contains("recipient"));
         assert_eq!(smtp_for("imap.gmail.com"), ("smtp.gmail.com".into(), false));
+        assert_eq!(smtp_for("imappro.zoho.com"), ("smtppro.zoho.com".into(), false));
         assert_eq!(smtp_for("outlook.office365.com"), ("smtp.office365.com".into(), true));
         assert_eq!(smtp_for("mail.example.com"), ("mail.example.com".into(), false));
     }
