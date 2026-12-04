@@ -212,8 +212,7 @@ impl Hub {
                 }
             }
 
-            let had_ops = self.db(|c| Ok(!db::due_ops(c, a.id, 1)?.0.is_empty()))?;
-            let next_op = self.run_ops(&mut s, a).await?;
+            let (ran_ops, next_op) = self.run_ops(&mut s, a).await?;
 
             if catching_up || background_at.is_none() {
                 self.status(a, "Syncing…");
@@ -223,7 +222,6 @@ impl Hub {
             let (inbox_id, ..) = self.db(|c| db::folder(c, a.id, "INBOX", "inbox"))?;
             let todo = self.db(|c| db::missing_bodies(c, inbox_id, BODY_MAX, 100))?;
             more |= !todo.is_empty();
-            fetch_bodies(self, &mut s, &todo).await?;
             more |= self.db(|c| db::apply_blocks(c, a.id))? > 0; // blocked mail goes out on the next pass
             // Most wake-ups change nothing you can see (a flag set elsewhere, a keepalive): then the window stays asleep.
             let now = self.db(|c| db::fingerprint(c, a.id))?;
@@ -231,6 +229,8 @@ impl Hub {
                 shown = now;
                 self.changed();
             }
+            // Show new headers before downloading bodies. A nonempty batch always gets another pass for its snippets.
+            fetch_bodies(self, &mut s, &todo).await?;
             catching_up = more;
             if more {
                 continue;
@@ -238,7 +238,7 @@ impl Hub {
 
             // Archive and sent mail only feed search and known contacts, so they are refreshed after your own actions
             // or every 10 minutes, not on every push from the server (each refresh is several round trips on the radio).
-            let due = had_ops || background_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600));
+            let due = ran_ops || background_at.is_none_or(|t| t.elapsed() > Duration::from_secs(600));
             if due {
                 background_at = Some(std::time::Instant::now());
             }
@@ -366,13 +366,15 @@ impl Hub {
         Ok(low > 1)
     }
 
-    /// Send every matured action. Returns seconds until the next one matures, if any.
-    async fn run_ops(&self, s: &mut Session, a: &Account) -> Result<Option<i64>> {
+    /// Send matured actions, returning whether any ran and the delay until the next one.
+    async fn run_ops(&self, s: &mut Session, a: &Account) -> Result<(bool, Option<i64>)> {
+        let mut ran = false;
         loop {
             let (ops, next) = self.db(|c| db::due_ops(c, a.id, CHUNK))?;
             if ops.is_empty() {
-                return Ok(next);
+                return Ok((ran, next));
             }
+            ran = true;
             // due_ops is ordered by (action, folder): each run of equal keys is one IMAP command.
             let mut rest = &ops[..];
             while let Some(first) = rest.first() {
@@ -433,17 +435,17 @@ async fn fetch_bodies(hub: &Hub, s: &mut Session, items: &[(i64, u32)]) -> Resul
         return Ok(());
     }
     let set = items.iter().map(|(_, u)| u.to_string()).collect::<Vec<_>>().join(",");
-    let fetched: Vec<_> = s.uid_fetch(set, "(UID BODY.PEEK[])").await?.try_collect().await?;
-    for f in &fetched {
-        let Some(&(id, _)) = items.iter().find(|(_, u)| Some(*u) == f.uid) else { continue };
-        let body = parse_body(f.body().unwrap_or(b""));
+    let mut pending: HashMap<_, _> = items.iter().map(|&(id, uid)| (uid, id)).collect();
+    let mut fetched = s.uid_fetch(set, "(UID BODY.PEEK[])").await?;
+    while let Some(f) = fetched.try_next().await? {
+        let (Some(uid), Some(raw)) = (f.uid, f.body()) else { continue };
+        let Some(id) = pending.remove(&uid) else { continue };
+        let body = parse_body(raw);
         hub.db(|c| db::set_body(c, id, &body))?;
     }
     // Anything the server did not return (expunged meanwhile) gets an empty body so we stop asking.
-    for (id, uid) in items {
-        if !fetched.iter().any(|f| f.uid == Some(*uid)) {
-            hub.db(|c| db::set_body(c, *id, &db::Body { html: Some(String::new()), ..Default::default() }))?;
-        }
+    for id in pending.into_values() {
+        hub.db(|c| db::set_body(c, id, &db::Body { html: Some(String::new()), ..Default::default() }))?;
     }
     Ok(())
 }
@@ -587,6 +589,10 @@ mod tests {
         let (inbox_id, ..) = hub.db(|c| db::folder(c, a.id, "INBOX", "inbox")).unwrap();
         let todo = hub.db(|c| db::missing_bodies(c, inbox_id, BODY_MAX, 25)).unwrap();
         assert_eq!(todo.len(), 3);
+        // A UID that disappeared during the fetch is marked complete too.
+        fetch_bodies(&hub, &mut s, &[(todo[0].0, u32::MAX), todo[1]]).await.unwrap();
+        assert_eq!(hub.db(|c| db::full(c, todo[0].0)).unwrap().body_text.as_deref(), Some(""));
+        assert!(hub.db(|c| db::full(c, todo[1].0)).unwrap().body_text.is_some_and(|s| !s.is_empty()));
         fetch_bodies(&hub, &mut s, &todo).await.unwrap();
         assert_eq!(hub.db(|c| db::search(c, "zebra", 10)).unwrap().len(), 1);
 
@@ -594,7 +600,8 @@ mod tests {
         let thread = rows.iter().find(|r| r.count == 2).unwrap().id;
         let ids = hub.db(|c| db::expand_threads(c, &[thread])).unwrap();
         hub.db(|c| db::enqueue(c, "Done", &ids, "done", 0)).unwrap();
-        assert_eq!(hub.run_ops(&mut s, &a).await.unwrap(), None);
+        assert_eq!(hub.run_ops(&mut s, &a).await.unwrap(), (true, None));
+        assert_eq!(hub.run_ops(&mut s, &a).await.unwrap(), (false, None));
         assert_eq!(s.select("INBOX").await.unwrap().exists, 1);
         let archive = hub.db(|c| db::folder_by_role(c, a.id, "archive")).unwrap().unwrap();
         assert_eq!(s.select(&archive).await.unwrap().exists, 2);

@@ -73,7 +73,6 @@ pub struct Account {
 pub struct Row {
     pub id: i64,
     pub account_id: i64,
-    pub thread_key: String,
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
@@ -366,22 +365,21 @@ pub fn missing_bodies(c: &Connection, folder_id: i64, max_size: u32, limit: u32)
 
 /// A message's sender verdict: the address's own if it has one, else its domain's, else NULL (never screened).
 const VERDICT: &str = "COALESCE((SELECT verdict FROM senders WHERE addr=m.from_addr), (SELECT verdict FROM senders WHERE addr=substr(m.from_addr, instr(m.from_addr,'@'))))";
-const ROW: &str = "m.id, m.account_id, m.thread_key, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged, m.snippet";
+const ROW: &str = "m.id, m.account_id, m.subject, m.from_name, m.from_addr, m.date, m.seen, m.flagged, m.snippet";
 
 fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
     Ok(Row {
         id: r.get(0)?,
         account_id: r.get(1)?,
-        thread_key: r.get(2)?,
-        subject: r.get(3)?,
-        from_name: r.get(4)?,
-        from_addr: r.get(5)?,
-        date: r.get(6)?,
-        seen: r.get(7)?,
-        flagged: r.get(8)?,
-        snippet: r.get(9)?,
-        fresh: r.get(10)?,
-        important: r.get(11)?,
+        subject: r.get(2)?,
+        from_name: r.get(3)?,
+        from_addr: r.get(4)?,
+        date: r.get(5)?,
+        seen: r.get(6)?,
+        flagged: r.get(7)?,
+        snippet: r.get(8)?,
+        fresh: r.get(9)?,
+        important: r.get(10)?,
         count,
         snooze: 0,
     })
@@ -414,9 +412,9 @@ pub fn inbox_at(c: &Connection, account: Option<i64>, view: &str, now: i64) -> R
     let mut s = c.prepare(&sql)?;
     let mut r: Vec<Row> = s
         .query_map(params![account, view, now], |r| {
-            let mut x = row(r, r.get(12)?)?;
-            x.seen = r.get(14)?; // thread is unread if any message is
-            x.snooze = r.get(15)?; // the newest message's: a reply that arrived since has none, and wins
+            let mut x = row(r, r.get(11)?)?;
+            x.seen = r.get(13)?; // thread is unread if any message is
+            x.snooze = r.get(14)?; // the newest message's: a reply that arrived since has none, and wins
             Ok(x)
         })?
         .collect::<rusqlite::Result<_>>()?;

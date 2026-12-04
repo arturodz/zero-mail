@@ -48,7 +48,7 @@ let rows: Row[] = [];
 let cursor = 0;
 const selected = new Set<number>();
 let open: Full | null = null;
-let showImages = false;
+let readerRequest: symbol | null = null;
 let asIs = localStorage.getItem("mailAsIs") === "1"; // show mail in its own colours even when the app is dark
 let frameToken = ""; // identifies our relay script in the current message frame
 // Senders you have approved remote images for. ponytail: localStorage; move to the database if it should follow you across machines.
@@ -66,18 +66,29 @@ let jobs: Job[] = [];
 
 // ---------- data ----------
 
-async function reload() {
+let refresh = 0;
+async function reload(initialCounts?: typeof waiting) {
+  const request = ++refresh;
+  const [nextRows, counts, nextJobs] = await Promise.all([
+    query ? invoke<Row[]>("search", { query }) : invoke<Row[]>("inbox", { account, view }),
+    initialCounts ?? invoke<typeof waiting>("counts", { account }),
+    invoke<Job[]>("jobs"),
+  ]);
+  if (request !== refresh) return;
   const keep = rows[cursor]?.id;
-  rows = query ? await invoke<Row[]>("search", { query }) : await invoke<Row[]>("inbox", { account, view });
-  waiting = await invoke<typeof waiting>("counts", { account });
+  rows = nextRows;
+  waiting = counts;
+  jobs = nextJobs;
   // One timer, set for the next reminder: nothing ticks in between.
   clearTimeout(wakeTimer);
   if (waiting.wake) wakeTimer = setTimeout(reloadSoon, Math.min(Math.max(0, waiting.wake * 1000 - Date.now()) + 1000, 2 ** 31 - 1));
   renderViews();
   const at = rows.findIndex((r) => r.id === keep);
   cursor = Math.max(0, Math.min(at >= 0 ? at : cursor, rows.length - 1));
-  for (const id of selected) if (!rows.some((r) => r.id === id)) selected.delete(id);
-  jobs = await invoke<Job[]>("jobs");
+  if (selected.size) {
+    const visible = new Set(rows.map((r) => r.id));
+    for (const id of selected) if (!visible.has(id)) selected.delete(id);
+  }
   render();
   renderStatus();
   // The open message may have just received its body, or been removed by an action.
@@ -104,12 +115,13 @@ function targets(): number[] {
 
 // Things that leave the list leave it now; the backend catches up. Waiting for it made quick follow-up keys hit stale rows.
 function leave(ids: number[]) {
+  ++refresh; // An earlier snapshot could put these rows straight back.
   const gone = new Set(ids);
   const next = rows.slice(cursor).find((r) => !gone.has(r.id)) ?? rows.slice(0, cursor).reverse().find((r) => !gone.has(r.id));
   rows = rows.filter((r) => !gone.has(r.id));
   cursor = next ? rows.indexOf(next) : 0;
   render();
-  if (open) rows[cursor] ? void openMessage() : closeReader();
+  if (readerRequest) rows[cursor] ? void openMessage() : closeReader();
 }
 
 async function act(action: string, ids = targets(), quiet = false) {
@@ -242,12 +254,7 @@ function warm() {
   if (ids.length) void invoke("prefetch", { ids }); // a no-op on battery; asked again once plugged in is not worth tracking
 }
 let shownRows = ""; // which slice of the list is in the DOM
-function render(scrolling = false) {
-  if (scrolling) {
-    // Scrolling within the rows already drawn (there are spares above and below) needs no work at all.
-    const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5), last = Math.min(rows.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 5);
-    if (`${first}-${last}` === shownRows) return;
-  }
+function render() {
   const viewing = !open && setup.hidden;
   clearTimeout(warmTimer);
   if (viewing && (query || view === "blocked" || view === "spam")) warmTimer = setTimeout(warm, 150);
@@ -268,11 +275,21 @@ function render(scrolling = false) {
     : view === "blocked" ? "a unblock, back to inbox|esc inbox"
     : view === "spam" ? "a not spam, back to inbox|esc inbox"
     : "e done|h remind me|a move sender to inbox") + "|c compose|r reply|⌘k commands";
-  $("hint").replaceChildren(...keys.split("|").flatMap((k) => [el("kbd", "", k.split(" ")[0]), k.slice(k.indexOf(" ") + 1)]));
+  const hint = $("hint");
+  if (hint.dataset.keys !== keys) {
+    hint.dataset.keys = keys;
+    hint.replaceChildren(...keys.split("|").flatMap((k) => [el("kbd", "", k.split(" ")[0]), k.slice(k.indexOf(" ") + 1)]));
+  }
   spacer.style.height = `${rows.length * ROW}px`;
+  renderRows();
+}
+
+function renderRows(scrolling = false) {
   const first = Math.max(0, Math.floor(list.scrollTop / ROW) - 5);
   const last = Math.min(rows.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 5);
-  shownRows = `${first}-${last}`;
+  const range = `${first}-${last}`;
+  if (scrolling && range === shownRows) return;
+  shownRows = range;
   const out: HTMLElement[] = [];
   for (let i = first; i < last; i++) {
     const r = rows[i];
@@ -301,7 +318,7 @@ function render(scrolling = false) {
 function move(delta: number) {
   if (!rows.length) return;
   cursor = Math.max(0, Math.min(rows.length - 1, cursor + delta));
-  if (open) return void openMessage();
+  if (readerRequest) return void openMessage();
   const top = cursor * ROW;
   if (top < list.scrollTop) list.scrollTop = top;
   else if (top + ROW > list.scrollTop + list.clientHeight) list.scrollTop = top + ROW - list.clientHeight;
@@ -321,8 +338,18 @@ function escapeHtml(s: string) {
 async function openMessage() {
   const r = rows[cursor];
   if (!r) return closeReader();
-  if (open?.id !== r.id) showImages = imagesOk.has(r.from_addr);
-  const m = (open = await invoke<Full>("message", { id: r.id }));
+  const request = readerRequest = Symbol();
+  let m: Full;
+  try {
+    m = await invoke<Full>("message", { id: r.id });
+  } catch (error) {
+    if (readerRequest === request) { closeReader(); toast(String(error)); }
+    return;
+  }
+  if (readerRequest !== request) return;
+  if (rows[cursor]?.id !== r.id) return closeReader();
+  open = m;
+  const showImages = imagesOk.has(m.from_addr);
   if (!r.seen) void act("seen", [r.id], true);
   $("r-subject").textContent = m.subject || "(no subject)";
   $("r-meta").replaceChildren(
@@ -390,6 +417,7 @@ window.addEventListener("message", (e) => {
 });
 
 function closeReader() {
+  readerRequest = null;
   open = null;
   reader.hidden = true;
   list.hidden = false;
@@ -474,6 +502,7 @@ function renderViews() {
 
 function switchAccount(index: number) {
   if (index > accounts.length) return;
+  if (readerRequest) closeReader();
   account = index === 0 ? null : accounts[index - 1].id;
   clearSearch();
   cursor = 0;
@@ -507,6 +536,7 @@ function toast(text: string) {
 }
 
 function showSetup() {
+  readerRequest = null;
   open = null;
   reader.hidden = true;
   list.hidden = true;
@@ -816,7 +846,7 @@ searchBox.addEventListener("input", () => {
     cursor = 0;
     list.scrollTop = 0;
     selected.clear();
-    if (open) closeReader();
+    if (readerRequest) closeReader();
     void reload();
   }, 40);
 });
@@ -841,7 +871,7 @@ const commands: Command[] = [
   { name: "Mark all as read (everything in this view)", keys: "", run: () => void act("seen", rows.filter((r) => !r.seen).map((r) => r.id)) },
   { name: "Mark all as done (read and archive everything in this view)", keys: "", run: () => void act("done", rows.map((r) => r.id)) },
   { name: "Toggle star", keys: "s", run: () => { const r = rows[cursor]; if (r) void act(r.flagged ? "unflag" : "flag", targets(), true); } },
-  { name: "Select conversation", keys: "x", run: () => { const r = rows[cursor]; if (!r) return; selected.has(r.id) ? selected.delete(r.id) : selected.add(r.id); move(1); render(); } },
+  { name: "Select conversation", keys: "x", run: () => { const r = rows[cursor]; if (!r) return; selected.has(r.id) ? selected.delete(r.id) : selected.add(r.id); move(1); } },
   { name: "Select all", keys: "⌘a", run: () => { rows.forEach((r) => selected.add(r.id)); render(); } },
   { name: "Undo", keys: "z", run: async () => { if (undoSend) { const u = undoSend; undoSend = null; return u(); } if (lastSnooze && Date.now() - lastSnooze.at < 6000) return void snooze(0, lastSnooze.ids); const label = await invoke<string | null>("undo"); toast(label ? `Undone: ${label}` : "Nothing to undo"); } },
   { name: "Remind me later", keys: "h", run: remindPrompt },
@@ -871,7 +901,7 @@ const commands: Command[] = [
   { name: "Go to top", keys: "g g", run: () => move(-rows.length) },
   { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
   { name: "Show mail in its original colours / dark (toggle)", keys: "o", run: () => { asIs = !asIs; localStorage.setItem("mailAsIs", asIs ? "1" : "0"); if (open) void openMessage(); } },
-  { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
+  { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
   { name: "Add account", keys: "", run: showSetup },
   { name: "Edit signature", keys: "", run: editSignature },
   { name: "Set account icon", keys: "", run: () => { const a = accounts.find((x) => x.id === account); a ? pickIcon(a) : pickAccount("icon for which account", pickIcon); } },
@@ -888,13 +918,13 @@ function goView(to: View) {
   clearSearch();
   cursor = 0;
   list.scrollTop = 0;
-  if (open) closeReader();
+  if (readerRequest) closeReader();
   void reload();
 }
 
 function back() {
   if (!setup.hidden && accounts.length) { setup.hidden = true; list.hidden = false; render(); }
-  else if (open) closeReader();
+  else if (readerRequest) closeReader();
   else if (selected.size) { selected.clear(); render(); }
   else if (query) { clearSearch(); void reload(); }
   else if (view !== "inbox") goView("inbox");
@@ -968,7 +998,7 @@ pInput.addEventListener("keydown", (e) => {
 
 // ---------- boot ----------
 
-list.addEventListener("scroll", () => render(true), { passive: true });
+list.addEventListener("scroll", () => renderRows(true), { passive: true });
 window.addEventListener("resize", () => render());
 document.addEventListener("visibilitychange", () => { if (!document.hidden && stale) { stale = false; reloadSoon(); } });
 list.addEventListener("click", (e) => {
@@ -983,8 +1013,9 @@ async function start() {
   renderTabs();
   if (!accounts.length) return showSetup();
   // Open on what matters: important mail if any is waiting, otherwise the inbox.
-  if ((await invoke<Partial<Record<View, number>>>("counts", { account })).important) view = "important";
-  await reload();
+  const counts = await invoke<typeof waiting>("counts", { account });
+  if (counts.important) view = "important";
+  await reload(counts);
 }
 
 document.documentElement.classList.toggle("mac", navigator.userAgent.includes("Mac")); // leaves room for the window controls

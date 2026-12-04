@@ -8,6 +8,9 @@ cd "$(dirname $0)/.."
 V=$1; [ -n "$V" ] || { echo "usage: scripts/release.sh <version>"; exit 1; }
 TEAM=${APPLE_TEAM_ID:-SN576XL2Z5}
 REPO=${ZERO_REPO:-arturodz/zero-mail}
+# Release notes come from CHANGELOG.md: the lines under "## <version>".
+NOTES=$(awk -v v="$V" '$0=="## "v{f=1;next} /^## /{f=0} f' CHANGELOG.md)
+[ -n "$NOTES" ] || { echo "add a '## $V' section to CHANGELOG.md first"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "commit or stash your changes first"; exit 1; }
 
 # The version lives in Cargo.toml only (tauri.conf.json has none, so Tauri reads it from there).
@@ -88,5 +91,5 @@ JSON
 git commit -qam "Zero $V" || true
 git tag v$V
 git push -q origin HEAD v$V
-gh release create v$V $R/Zero.dmg $R/Zero.app.tar.gz $R/latest.json --repo $REPO --title "Zero $V" --generate-notes
+gh release create v$V $R/Zero.dmg $R/Zero.app.tar.gz $R/latest.json --repo $REPO --title "Zero $V" --notes "$NOTES"
 echo "released: https://github.com/$REPO/releases/tag/v$V"

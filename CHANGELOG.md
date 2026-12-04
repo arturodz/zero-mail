@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.1.2
+
+- A slow message can no longer reappear after you have moved on: pressing `j` or `Esc` while one is loading now wins.
+- Archived conversations no longer pop back into the list for a moment, and a slow search cannot replace a newer one.
+- New mail shows in the list before its contents finish downloading.
+- The list refreshes faster, and scrolling does less work.
+- Uses less memory while downloading mail.
+
+## 0.1.1
+
+- Dark mode for mail: messages follow the app's dark theme, pictures stay as sent. `o` shows a message in its original colours.
+- Messages with attachments show their text first, then the rest.
+- In search results, Blocked and Spam, the message under the cursor is loaded ahead of time (only when plugged in).
+
+## 0.1.0
+
+First public release.
+
+- Keyboard-driven mail for Gmail and any IMAP server, several accounts in one unified inbox.
+- Senders sorted into important, inbox, notifications, reference and new; blocking, with Blocked and Spam views.
+- Remind me later, compose and reply with a 6-second undo, attachments, full-text search.
+- Signed and notarized; updates itself from GitHub releases when you ask.

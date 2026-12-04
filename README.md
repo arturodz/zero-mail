@@ -81,7 +81,7 @@ Every run starts from empty mailboxes and a fresh database.
 scripts/release.sh 0.2.0
 ```
 
-Runs the tests, builds a universal app, has Apple sign and notarize it, and publishes a GitHub release with `Zero.dmg` plus the files installed copies update from (`Zero.app.tar.gz`, `latest.json`). Updates are verified against a key that never leaves the maintainer's machine.
+Write the notes under `## 0.2.0` in `CHANGELOG.md` first; they become the release notes. The script runs the tests, builds a universal app, has Apple sign and notarize it, and publishes a GitHub release with `Zero.dmg` plus the files installed copies update from (`Zero.app.tar.gz`, `latest.json`). Updates are verified against a key that never leaves the maintainer's machine.
 
 ## Not built yet
 

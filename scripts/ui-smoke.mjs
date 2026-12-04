@@ -9,7 +9,7 @@ const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 await page.addInitScript(() => {
-  const mk = (i) => ({ id: i, account_id: 1, thread_key: "t" + i, subject: "Subject " + i, from_name: i % 2 ? "Cold Caller" : "", from_addr: "sdr" + i + "@outbound.io", date: 1796292000 - i * 3600, seen: i % 3 === 0, flagged: i === 2, snippet: "snippet " + i, count: i === 1 ? 3 : 1 });
+  const mk = (i) => ({ id: i, account_id: 1, subject: "Subject " + i, from_name: i % 2 ? "Cold Caller" : "", from_addr: "sdr" + i + "@outbound.io", date: 1796292000 - i * 3600, seen: i % 3 === 0, flagged: i === 2, snippet: "snippet " + i, count: i === 1 ? 3 : 1 });
   let rows = Array.from({ length: 5000 }, (_, i) => mk(i + 1));
   window.calls = [];
   const cbs = {};
@@ -22,8 +22,13 @@ await page.addInitScript(() => {
       if (cmd === "set_signature") { window.signature = args.text; return null; }
       if (cmd === "accounts") return [{ id: 1, email: "a@x.com", name: "A", signature: window.signature ?? "" }, { id: 2, email: "b@y.com", name: "B", signature: "" }];
       if (cmd === "inbox") return rows;
+      if (cmd === "search" && args.query === window.holdQuery) await new Promise((resolve) => { window.releaseSearch = resolve; });
       if (cmd === "search") return rows.filter((r) => r.subject.includes(args.query)).slice(0, 200);
       if (cmd === "jobs") return []; if (cmd === "counts") return { inbox: rows.length, new: 2 }; if (cmd === "screen") return "x@y.z";
+      if (cmd === "message" && window.holdMessage) {
+        window.holdMessage = false;
+        await new Promise((resolve) => { window.releaseMessage = resolve; });
+      }
       if (cmd === "message") { const r = rows.find((x) => x.id === args.id); return { ...r, to_addrs: "a@x.com, team@work.com", cc_addrs: "boss@work.com, b@y.com", reply_to: "", message_id: "m" + r.id, attachments: r.id === 6 ? '[["deck.pdf",2048]]' : "", list_unsub: "", body_text: "hi", body_html: '<p id="b">Hello <a href="https://example.com/x">link</a><img src="https://t.co/p.gif"><script>parent.hacked=1</' + 'script></p>' }; }
       if (cmd === "act") { if (["archive", "done", "trash", "spam"].includes(args.action)) rows = rows.filter((r) => !args.ids.includes(r.id)); setTimeout(() => window.dispatchEvent(new Event("mock-changed"))); return null; }
       if (cmd === "undo") return "Archived";
@@ -94,6 +99,22 @@ await page.waitForSelector("#reader", { state: "hidden" });
 assert.equal(await cursorText(), "Subject 6");
 step("keys work after clicking inside a message; e archives and advances; Esc returns");
 
+// A slow read must lose to the next navigation, including Escape before the reader first appears.
+for (const key of ["j", "Escape"]) {
+  await page.evaluate(() => { window.holdMessage = true; window.releaseMessage = null; });
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => !!window.releaseMessage);
+  await page.keyboard.press(key);
+  if (key === "j") await subjectIs("Subject 7");
+  await page.evaluate(async () => { window.releaseMessage(); await new Promise((r) => setTimeout(r, 0)); });
+  if (key === "j") {
+    assert.equal(await page.textContent("#r-subject"), "Subject 7");
+    await page.keyboard.press("Escape");
+  }
+  assert.ok(await page.locator("#reader").isHidden());
+}
+step("a slow reader response cannot reverse a later navigation or Escape");
+
 const before = (await acts()).length;
 await page.keyboard.press("/");
 await page.keyboard.type("Subject 49");
@@ -104,6 +125,19 @@ assert.equal(await cursorText(), "Subject 490");
 await page.keyboard.press("Escape");
 await page.waitForFunction(() => document.querySelector("#search").value === "" && document.querySelector(".row .subject")?.textContent === "Subject 4");
 step("search: typing is not treated as commands, Esc returns to the inbox");
+
+// An older search can finish after the user has already chosen another query.
+await page.evaluate(() => { window.holdQuery = "Subject 71"; });
+await page.fill("#search", "Subject 71");
+await page.waitForFunction(() => !!window.releaseSearch);
+await page.fill("#search", "Subject 82");
+await cursorIs("Subject 82");
+await page.evaluate(async () => { window.releaseSearch(); await new Promise((r) => setTimeout(r, 0)); });
+assert.equal(await cursorText(), "Subject 82");
+await page.keyboard.press("Enter");
+await page.keyboard.press("Escape");
+await page.waitForFunction(() => document.querySelector("#search").value === "" && document.querySelector(".row .subject")?.textContent === "Subject 4");
+step("late search results cannot replace the current list");
 
 await page.keyboard.press("Meta+k");
 await page.waitForSelector("#palette[open]");
