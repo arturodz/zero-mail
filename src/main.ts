@@ -13,25 +13,29 @@ const list = $("list"), spacer = $("spacer"), empty = $("empty"), reader = $("re
 const searchBox = $<HTMLInputElement>("search"), palette = $<HTMLDialogElement>("palette"), pInput = $<HTMLInputElement>("p-input"), pList = $("p-list");
 const frame = $<HTMLIFrameElement>("r-body");
 const compose = $<HTMLFormElement>("compose"), suggest = $("c-suggest"), picker = $<HTMLInputElement>("c-pick");
-// The wordmark, drawn in box characters; each letter is coloured separately.
-const LETTERS: [string, string[]][] = [
-  ["z", ["███████╗", "╚══███╔╝", "  ███╔╝ ", " ███╔╝  ", "███████╗", "╚══════╝"]],
-  ["e", ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"]],
-  ["r", ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██║  ██║", "╚═╝  ╚═╝"]],
-  ["o", [" ██████╗ ", "██╔═══██╗", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "]],
-];
-function logo() {
+// Block letters for the wordmark and the empty-section banners; each letter is coloured separately.
+const BLOCK: Record<string, string[]> = {
+  "Z": ["███████╗", "╚══███╔╝", "  ███╔╝ ", " ███╔╝  ", "███████╗", "╚══════╝"],
+  "E": ["███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"],
+  "R": ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔══██╗", "██║  ██║", "╚═╝  ╚═╝"],
+  "O": [" ██████╗ ", "██╔═══██╗", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "],
+  "P": ["██████╗ ", "██╔══██╗", "██████╔╝", "██╔═══╝ ", "██║     ", "╚═╝     "],
+  "H": ["██╗  ██╗", "██║  ██║", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+  "W": ["██╗    ██╗", "██║    ██║", "██║ █╗ ██║", "██║███╗██║", "╚███╔███╔╝", " ╚══╝╚══╝ "],
+  "S": ["███████╗", "██╔════╝", "███████╗", "╚════██║", "███████║", "╚══════╝"],
+  "N": ["███╗   ██╗", "████╗  ██║", "██╔██╗ ██║", "██║╚██╗██║", "██║ ╚████║", "╚═╝  ╚═══╝"],
+  "A": [" █████╗ ", "██╔══██╗", "███████║", "██╔══██║", "██║  ██║", "╚═╝  ╚═╝"],
+  "D": ["██████╗ ", "██╔══██╗", "██║  ██║", "██║  ██║", "██████╔╝", "╚═════╝ "],
+  "U": ["██╗   ██╗", "██║   ██║", "██║   ██║", "██║   ██║", "╚██████╔╝", " ╚═════╝ "],
+  "?": ["██████╗ ", "╚════██╗", "  ▄███╔╝", "  ▀▀══╝ ", "  ██╗   ", "  ╚═╝   "],
+};
+function logo(word = "ZERO") {
   const pre = document.createElement("pre");
   pre.className = "logo";
   pre.setAttribute("role", "img");
-  pre.setAttribute("aria-label", "Zero");
+  pre.setAttribute("aria-label", word);
   for (let line = 0; line < 6; line++) {
-    for (const [cls, rows] of LETTERS) {
-      const s = document.createElement("span");
-      s.className = cls;
-      s.textContent = rows[line];
-      pre.append(s);
-    }
+    [...word].forEach((ch, i) => pre.append(el("span", "zero"[i % 4], BLOCK[ch][line])));
     pre.append("\n");
   }
   return pre;
@@ -52,7 +56,7 @@ let query = "";
 // Every conversation is in exactly one view, by its sender: important, inbox (accepted senders), notifications,
 // reference, or new senders (quarantined until you decide).
 // "later" holds what you asked to be reminded of, until its time comes.
-type View = "important" | "inbox" | "notify" | "news" | "new" | "later";
+type View = "important" | "inbox" | "notify" | "news" | "new" | "later" | "blocked" | "spam";
 let view: View = "inbox";
 let waiting: Partial<Record<View | "wake", number>> = {}; // conversations in each view; wake = when the next reminder is due (unix seconds)
 let wakeTimer = 0;
@@ -111,7 +115,7 @@ async function act(action: string, ids = targets(), quiet = false) {
   if (!ids.length) return;
   selected.clear();
   lastSnooze = null; // z now belongs to this newer action (a send still waiting keeps first claim on z: it is the one that cannot be fixed later)
-  if (["archive", "done", "trash", "spam"].includes(action)) leave(ids);
+  if (["archive", "done", "trash", "spam", "inbox"].includes(action)) leave(ids);
   await invoke("act", { ids, action });
   if (!quiet) toast("Z to undo");
 }
@@ -124,7 +128,10 @@ async function screen(verdict: "allow" | "notify" | "news" | "important" | "bloc
     // Filing a sender also finishes the conversation in front of you: sorted, read, archived, in one key.
     const filed = { notify: "notifications", news: "reference", important: "important" }[verdict as string];
     if (filed) await act("done", [r.id], true);
+    const rescued = verdict === "allow" && !query && (view === "blocked" || view === "spam"); // accepting from Trash or Spam also fetches the mail back
+    if (rescued) await act("inbox", [r.id], true);
     toast(filed ? `${who} → ${filed}, done  ·  z brings it back, a moves the sender to the inbox`
+      : rescued ? `accepted ${who}, back to the inbox  ·  z to undo`
       : verdict === "allow" ? `accepted ${who}`
       : `${verdict === "block_spam" ? "blocked and reported" : "blocked"} ${who}  ·  z to undo`);
   } catch (err) {
@@ -205,6 +212,19 @@ function when(ts: number) {
   return d.getFullYear() === now.getFullYear() ? day.format(d) : d.toLocaleDateString();
 }
 
+// What an empty section shows: [banner word (letters must be in BLOCK), caption].
+const EMPTY: Record<string, [string, string]> = {
+  inbox: ["ZERO", "inbox zero"],
+  important: ["PHEW", "nothing important waiting"],
+  notify: ["SHHH", "no notifications · the robots are asleep"],
+  news: ["NADA", "no reference mail"],
+  new: ["WHO?", "no new senders · nobody is knocking"],
+  later: ["ZZZ", "no reminders set · future you owes nothing"],
+  blocked: ["NOPE", "nothing from blocked senders in Trash"],
+  spam: ["WOW", "no spam · enjoy it while it lasts"],
+  search: ["HUH?", "no results"],
+};
+
 function el(tag: string, cls: string, text: string) {
   const e = document.createElement(tag);
   e.className = cls;
@@ -223,17 +243,20 @@ function render(scrolling = false) {
   const viewing = !open && setup.hidden;
   list.hidden = !viewing;
   empty.hidden = !viewing || rows.length > 0;
-  const nothing = query ? "no results" : !accounts.length ? "" : { important: "nothing important waiting", inbox: "inbox zero", notify: "no notifications", news: "no reference mail", new: "no new senders", later: "no reminders set" }[view];
-  if (empty.dataset.text !== nothing) {
-    empty.dataset.text = nothing;
-    empty.replaceChildren(...(nothing === "inbox zero" ? [logo()] : []), nothing);
+  const blank = query ? "search" : !accounts.length ? "" : view;
+  if (empty.dataset.text !== blank) {
+    empty.dataset.text = blank;
+    const [word, says] = EMPTY[blank] ?? ["", ""];
+    empty.replaceChildren(...(word ? [logo(word)] : []), says);
   }
   const where = !compose.hidden ? "compose" : query ? "search" : view;
   document.body.dataset.view = where;
-  $("mode").textContent = { important: "important", inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", later: "later", search: "search", compose: "compose" }[where];
+  $("mode").textContent = { important: "important", inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", later: "later", blocked: "blocked", spam: "spam", search: "search", compose: "compose" }[where];
   const keys = !compose.hidden ? `⌘↵ send|⌘⇧a attach${accounts.length > 1 ? "|⌘⇧f from" : ""}|esc discard` : (view === "new" ? "a accept|p important|n notification|l reference|b block|! block+spam"
     : view === "inbox" ? "e done|h remind me|b block|n notification|l reference|p important"
     : view === "later" ? "h change time|e done"
+    : view === "blocked" ? "a unblock, back to inbox|esc inbox"
+    : view === "spam" ? "a not spam, back to inbox|esc inbox"
     : "e done|h remind me|a move sender to inbox") + "|c compose|r reply|⌘k commands";
   $("hint").replaceChildren(...keys.split("|").flatMap((k) => [el("kbd", "", k.split(" ")[0]), k.slice(k.indexOf(" ") + 1)]));
   spacer.style.height = `${rows.length * ROW}px`;
@@ -824,6 +847,8 @@ const commands: Command[] = [
   { name: "Go to reference", keys: "g l", run: () => goView("news") },
   { name: "Go to new senders", keys: "g s", run: () => goView("new") },
   { name: "Go to later (reminders waiting)", keys: "g h", run: () => goView("later") },
+  { name: "Go to blocked (mail from blocked senders, in Trash)", keys: "", run: () => goView("blocked") },
+  { name: "Go to spam", keys: "", run: () => goView("spam") },
   { name: "Go to top", keys: "g g", run: () => move(-rows.length) },
   { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
   { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },

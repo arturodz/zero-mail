@@ -297,6 +297,17 @@ await page.keyboard.press("Meta+0");
 await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at(-1)[1].account === null && !document.querySelector("#tabs button"));
 step("cmd+2 narrows to one account and says so; cmd+0 is the unified inbox again");
 
+await page.keyboard.press("Meta+k"); await page.keyboard.type("go to spam"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at(-1)[1].view === "spam" && document.body.dataset.view === "spam");
+await page.keyboard.press("a"); // not spam: accept the sender and fetch the mail back
+await page.waitForFunction(() => /back to the inbox/.test(document.querySelector("#toast").textContent));
+assert.equal((await acts()).at(-1)[0], "inbox");
+await page.keyboard.press("Meta+k"); await page.keyboard.type("go to blocked"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at(-1)[1].view === "blocked");
+await page.keyboard.press("Escape");
+await page.waitForFunction(() => document.body.dataset.view === "inbox");
+step("cmd+k: go to spam and go to blocked; a brings a conversation back to the inbox");
+
 assert.deepEqual(errors.filter((e) => !/Content Security Policy|Content-Security-Policy|t\.co|sandboxed/.test(e)), []);
 console.log("UI smoke test passed");
 await browser.close();

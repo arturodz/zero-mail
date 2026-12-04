@@ -60,6 +60,7 @@ fn act(hub: State<'_, Arc<Hub>>, ids: Vec<i64>, action: String) -> Cmd<()> {
         "done" => "Done:",
         "trash" => "Trashed",
         "spam" => "Marked as spam",
+        "inbox" => "Moved to inbox",
         "seen" => "Marked read",
         "unseen" => "Marked unread",
         "flag" => "Starred",

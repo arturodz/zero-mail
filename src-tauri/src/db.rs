@@ -283,6 +283,8 @@ pub fn insert_headers(c: &mut Connection, account: i64, folder_id: i64, me: &str
         let mut fts = tx.prepare("INSERT INTO fts(rowid,subject,sender,body) VALUES(?,?,?,'')")?;
         let mut known = tx.prepare("INSERT OR IGNORE INTO senders(addr,verdict) VALUES(?,'allow')")?;
         let (mut contact_in, mut contact_out) = (tx.prepare(CONTACT_IN)?, tx.prepare(CONTACT_OUT)?);
+        // Whoever lands in Spam or Trash is not someone to suggest when you type an address.
+        let junk: bool = tx.query_row("SELECT role IN ('trash','spam') FROM folders WHERE id=?", [folder_id], |r| r.get(0))?;
         for h in hs {
             let mine = h.from_addr.eq_ignore_ascii_case(me);
             if mine {
@@ -300,7 +302,7 @@ pub fn insert_headers(c: &mut Connection, account: i64, folder_id: i64, me: &str
                     for to in recipients(&h.to_addrs) {
                         contact_out.execute([to])?;
                     }
-                } else if h.from_addr.contains('@') {
+                } else if !junk && h.from_addr.contains('@') {
                     contact_in.execute(params![h.from_addr, h.from_name, 1])?;
                 }
             }
@@ -390,6 +392,7 @@ fn row(r: &rusqlite::Row, count: i64) -> rusqlite::Result<Row> {
 /// Every message is in exactly one view, decided by its sender's verdict:
 /// "important", "inbox" (accepted senders: the catch-all), "notify", "news" (reference), "new" (never screened:
 /// quarantined until you decide). "all" ignores verdicts.
+/// Two more look outside the inbox: "spam" is the server's spam folder, "blocked" is Trash mail from senders you blocked.
 /// A snoozed conversation is in none of them until its time comes (or a new message arrives in it); meanwhile it
 /// is in "later". Once back it sorts by its reminder time, so it lands on top.
 // ponytail: snooze lives only in this database: the mail stays in the server's inbox, so other clients still show
@@ -403,8 +406,8 @@ pub fn inbox_at(c: &Connection, account: Option<i64>, view: &str, now: i64) -> R
     let sql = format!(
         "SELECT {ROW}, {VERDICT} IS NULL, IFNULL({VERDICT}='important',0), COUNT(*), MAX(m.date), SUM(m.seen)=COUNT(*), m.snooze
          FROM folders f CROSS JOIN messages m ON m.folder_id=f.id -- CROSS JOIN pins the order: inbox rows only, never a scan of all mail
-         WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)
-           AND CASE ?2 WHEN 'all' THEN 1 WHEN 'later' THEN 1 WHEN 'new' THEN {VERDICT} IS NULL WHEN 'inbox' THEN IFNULL({VERDICT}='allow',0) ELSE IFNULL({VERDICT}=?2,0) END
+         WHERE f.role=CASE ?2 WHEN 'spam' THEN 'spam' WHEN 'blocked' THEN 'trash' ELSE 'inbox' END AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)
+           AND CASE ?2 WHEN 'all' THEN 1 WHEN 'later' THEN 1 WHEN 'spam' THEN 1 WHEN 'blocked' THEN IFNULL({VERDICT}='block',0) WHEN 'new' THEN {VERDICT} IS NULL WHEN 'inbox' THEN IFNULL({VERDICT}='allow',0) ELSE IFNULL({VERDICT}=?2,0) END
          GROUP BY m.account_id, m.thread_key HAVING (SUM(m.snooze<=?3)=0) = (?2='later') -- hidden only while every message is snoozed
          ORDER BY MAX(m.date) DESC, m.id DESC"
     );
@@ -481,7 +484,7 @@ pub fn search(c: &Connection, q: &str, limit: u32) -> Result<Vec<Row>> {
         // Take the newest few hundred matches straight off the index (its order is date order), then load only those.
         "WITH hits AS (SELECT rowid & 16777215 AS id FROM fts WHERE fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2*3)
          SELECT {ROW}, 0, 0 FROM hits JOIN messages m ON m.id=hits.id
-         WHERE m.hidden=0
+         WHERE m.hidden=0 AND m.folder_id NOT IN (SELECT id FROM folders WHERE role IN ('trash','spam'))
          GROUP BY m.account_id, CASE WHEN m.message_id='' THEN m.id ELSE m.message_id END
          ORDER BY m.date DESC LIMIT ?2"
     );
@@ -580,7 +583,7 @@ fn enqueue_for(c: &mut Connection, label: &str, ids: &[i64], action: &str, delay
              SELECT ?1,m.account_id,m.id,f.name,m.uid,?2,?3 FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=?4",
         )?;
         let local = match action {
-            "archive" | "trash" | "spam" => "UPDATE messages SET hidden=1 WHERE id=?",
+            "archive" | "trash" | "spam" | "inbox" => "UPDATE messages SET hidden=1 WHERE id=?", // "inbox": back out of Trash or Spam
             "done" => "UPDATE messages SET hidden=1, seen=1 WHERE id=?",
             "seen" => "UPDATE messages SET seen=1 WHERE id=?",
             "unseen" => "UPDATE messages SET seen=0 WHERE id=?",
@@ -618,7 +621,7 @@ pub fn undo(c: &mut Connection) -> Result<Option<String>> {
     if let Some(s) = sender {
         tx.execute("DELETE FROM senders WHERE addr=?", [s])?;
     }
-    tx.execute("UPDATE messages SET hidden=0 WHERE id IN (SELECT message_id FROM ops WHERE job_id=? AND action IN ('archive','done','trash','spam'))", [job])?;
+    tx.execute("UPDATE messages SET hidden=0 WHERE id IN (SELECT message_id FROM ops WHERE job_id=? AND action IN ('archive','done','trash','spam','inbox'))", [job])?;
     for (a, col, v) in [("seen", "seen", 0), ("unseen", "seen", 1), ("flag", "flagged", 0), ("unflag", "flagged", 1)] {
         tx.execute(&format!("UPDATE messages SET {col}={v} WHERE id IN (SELECT message_id FROM ops WHERE job_id=? AND action='{a}')"), [job])?;
     }
@@ -869,6 +872,28 @@ mod tests {
         block(&mut c, "x@pest.io", true).unwrap();
         assert!(inbox(&c, None, "all").unwrap().is_empty());
         assert_eq!(c.query_row("SELECT action FROM ops WHERE uid=10", [], |r| r.get::<_, String>(0)).unwrap(), "spam");
+    }
+
+    #[test]
+    fn blocked_and_spam_views_read_trash_and_spam() {
+        let mut c = db();
+        let (trash, ..) = folder(&c, 1, "Trash", "trash").unwrap();
+        let (spam, ..) = folder(&c, 1, "Junk", "spam").unwrap();
+        let h = |uid, from: &str| Header { uid, from_name: "Zed".into(), from_addr: from.into(), subject: "zebra offer".into(), thread_key: format!("j{uid}"), message_id: format!("j{uid}"), ..Default::default() };
+        block(&mut c, "bot@cold.io", false).unwrap();
+        insert_headers(&mut c, 1, trash, "me@x.com", &[h(1, "bot@cold.io"), h(2, "zed@deleted.io")]).unwrap();
+        insert_headers(&mut c, 1, spam, "me@x.com", &[h(1, "zed@scam.io")]).unwrap();
+        let from = |c: &Connection, view| inbox(c, None, view).unwrap().into_iter().map(|r| r.from_addr).collect::<Vec<_>>();
+        assert_eq!(from(&c, "blocked"), ["bot@cold.io"]); // mail you merely deleted is not "blocked"
+        assert_eq!(from(&c, "spam"), ["zed@scam.io"]);
+        assert!(search(&c, "zebra", 10).unwrap().is_empty() && contacts(&c, "zed", 10).unwrap().is_empty());
+        // Back to the inbox: gone from the view at once, queued as a move out of Spam, and z undoes it.
+        let id = inbox(&c, None, "spam").unwrap()[0].id;
+        enqueue(&mut c, "Moved to inbox", &[id], "inbox", 60).unwrap();
+        assert!(from(&c, "spam").is_empty());
+        assert_eq!(c.query_row("SELECT folder||'/'||action FROM ops WHERE message_id=?", [id], |r| r.get::<_, String>(0)).unwrap(), "Junk/inbox");
+        undo(&mut c).unwrap();
+        assert_eq!(from(&c, "spam"), ["zed@scam.io"]);
     }
 
     #[test]

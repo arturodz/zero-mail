@@ -43,6 +43,7 @@
 [data-view="news"] { --view: var(--magenta); }
 [data-view="new"] { --view: var(--cyan); }
 [data-view="later"] { --view: var(--orange); }
+[data-view="blocked"], [data-view="spam"] { --view: var(--red); }
 [data-view="search"], [data-view="compose"] { --view: var(--fg); }
 
 * { box-sizing: border-box; }

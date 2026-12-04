@@ -170,8 +170,9 @@ impl Hub {
         let mut s = connect(&a.host, a.port, &a.username, &password(&a.email)?).await?;
         self.discover(&mut s, a).await?;
         // Older mail for search, and sent mail so people you have written to count as known senders.
+        // Trash and Spam only so "go to blocked" and "go to spam" have something to show.
         let mut background = vec![];
-        for role in ["archive", "sent"] {
+        for role in ["archive", "sent", "trash", "spam"] {
             if let Some(name) = self.db(|c| db::folder_by_role(c, a.id, role))? {
                 background.push((name, role));
             }
@@ -229,7 +230,7 @@ impl Hub {
                 background_at = Some(std::time::Instant::now());
             }
             for (name, role) in background.iter().filter(|_| due) {
-                while !w.dirty.load(Ordering::Relaxed) && self.sync_folder(&mut s, a, name, role, false).await? {}
+                while !w.dirty.load(Ordering::Relaxed) && self.sync_folder(&mut s, a, name, role, matches!(*role, "trash" | "spam")).await? {} // those two empty themselves on the server: keep up
             }
             if w.dirty.load(Ordering::Relaxed) {
                 continue;
