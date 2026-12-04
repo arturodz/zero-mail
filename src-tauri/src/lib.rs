@@ -197,6 +197,22 @@ fn screen(hub: State<'_, Arc<Hub>>, id: i64, verdict: String) -> Cmd<String> {
     Ok(key)
 }
 
+/// The newest release's version if it is newer than this copy (releases come from scripts/release.sh). With
+/// `install`, also download it, swap it in and restart; without, only look, so the app can ask first.
+#[tauri::command]
+async fn update(app: tauri::AppHandle, install: bool) -> Cmd<Option<String>> {
+    use tauri_plugin_updater::UpdaterExt;
+    if cfg!(debug_assertions) {
+        return Ok(None); // a development build must not replace itself with a release
+    }
+    let Some(u) = app.updater().map_err(|x| x.to_string())?.check().await.map_err(|x| x.to_string())? else { return Ok(None) };
+    if install {
+        u.download_and_install(|_, _| {}, || {}).await.map_err(|x| x.to_string())?;
+        app.restart();
+    }
+    Ok(Some(u.version.clone()))
+}
+
 #[tauri::command]
 fn undo(hub: State<'_, Arc<Hub>>) -> Cmd<Option<String>> {
     let r = hub.db(db::undo).map_err(e)?;
@@ -220,6 +236,7 @@ fn clear_job(hub: State<'_, Arc<Hub>>, id: i64) -> Cmd<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -232,7 +249,7 @@ pub fn run() {
             app.manage(hub);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, snooze, send_mail, set_signature, set_icon, contacts, save_attachments, undo, jobs, clear_job])
+        .invoke_handler(tauri::generate_handler![accounts, add_account, inbox, search, message, act, screen, counts, snooze, send_mail, set_signature, set_icon, contacts, save_attachments, undo, jobs, clear_job, update])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

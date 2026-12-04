@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Zero",
-  "version": "0.1.0",
   "identifier": "com.arturodiaz.zero",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -33,13 +32,25 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "app"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "category": "Productivity",
+    "copyright": "MIT License"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA0QjI3QzQ5REUzNDY4MjkKUldRcGFEVGVTWHl5QkJCOUZwRFVpK1hsdXBtSnkzQWtjZ29oVGZYTGN1S1VuZ1dWR25DVjJjejIK",
+      "endpoints": [
+        "https://github.com/arturodz/zero-mail/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

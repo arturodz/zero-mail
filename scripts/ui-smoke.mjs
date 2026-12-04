@@ -27,6 +27,7 @@ await page.addInitScript(() => {
       if (cmd === "message") { const r = rows.find((x) => x.id === args.id); return { ...r, to_addrs: "a@x.com, team@work.com", cc_addrs: "boss@work.com, b@y.com", reply_to: "", message_id: "m" + r.id, attachments: r.id === 6 ? '[["deck.pdf",2048]]' : "", list_unsub: "", body_text: "hi", body_html: '<p id="b">Hello <a href="https://example.com/x">link</a><img src="https://t.co/p.gif"><script>parent.hacked=1</' + 'script></p>' }; }
       if (cmd === "act") { if (["archive", "done", "trash", "spam"].includes(args.action)) rows = rows.filter((r) => !args.ids.includes(r.id)); setTimeout(() => window.dispatchEvent(new Event("mock-changed"))); return null; }
       if (cmd === "undo") return "Archived";
+      if (cmd === "update") return args.install || !window.newRelease ? null : "9.9.9";
       if (cmd === "contacts") return args.query.toLowerCase().startsWith("an") ? [["Ana Torres", "ana@friend.org"], ["", "andy@work.com"]] : [];
       if (cmd === "plugin:event|listen") { if (args.event === "changed") window.addEventListener("mock-changed", () => cbs[args.handler]({ event: "changed", payload: null, id: 1 })); return 1; }
       return null;
@@ -307,6 +308,14 @@ await page.waitForFunction(() => window.calls.filter((c) => c[0] === "inbox").at
 await page.keyboard.press("Escape");
 await page.waitForFunction(() => document.body.dataset.view === "inbox");
 step("cmd+k: go to spam and go to blocked; a brings a conversation back to the inbox");
+
+await page.evaluate(() => (window.newRelease = true));
+await page.keyboard.press("Meta+k"); await page.keyboard.type("check for updates"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => /Zero 9\.9\.9 is out/.test(document.querySelector("#status").textContent)); // asked quietly, nothing installed yet
+assert.ok(await page.evaluate(() => !window.calls.some((c) => c[0] === "update" && c[1].install)));
+await page.keyboard.press("Meta+k"); await page.keyboard.type("update zero"); await page.keyboard.press("Enter");
+await page.waitForFunction(() => window.calls.some((c) => c[0] === "update" && c[1].install));
+step("a new release shows as a line in the status bar; it installs only when asked");
 
 assert.deepEqual(errors.filter((e) => !/Content Security Policy|Content-Security-Policy|t\.co|sandboxed/.test(e)), []);
 console.log("UI smoke test passed");

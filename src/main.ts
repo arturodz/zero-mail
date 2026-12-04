@@ -469,6 +469,7 @@ function switchAccount(index: number) {
 function renderStatus() {
   const s = $("status");
   const parts: HTMLElement[] = [];
+  if (newVersion) parts.push(el("span", "", `Zero ${newVersion} is out · ⌘K update  `));
   if (outgoing) parts.push(el("span", "", `sending${outgoing > 1 ? ` ${outgoing}` : ""}…  `));
   for (const j of jobs) {
     // Single actions inside their undo window are noise; show real background work and every failure.
@@ -849,6 +850,8 @@ const commands: Command[] = [
   { name: "Go to later (reminders waiting)", keys: "g h", run: () => goView("later") },
   { name: "Go to blocked (mail from blocked senders, in Trash)", keys: "", run: () => goView("blocked") },
   { name: "Go to spam", keys: "", run: () => goView("spam") },
+  { name: "Check for updates", keys: "", run: () => void checkUpdate(true) },
+  { name: "Update Zero and restart", keys: "", run: () => void installUpdate() },
   { name: "Go to top", keys: "g g", run: () => move(-rows.length) },
   { name: "Go to bottom", keys: "G", run: () => move(rows.length) },
   { name: "Load remote images (always for this sender)", keys: "i", run: () => { if (open) { showImages = true; imagesOk.add(open.from_addr); localStorage.setItem("imageSenders", JSON.stringify([...imagesOk])); void openMessage(); } } },
@@ -970,6 +973,27 @@ async function start() {
 document.documentElement.classList.toggle("mac", navigator.userAgent.includes("Mac")); // leaves room for the window controls
 searchBox.placeholder = "/ search";
 void listen("changed", reloadSoon);
+
+// Updates ask, they never interrupt: a new release shows as one quiet line in the status bar until you say yes.
+// ponytail: looks at launch and once a day. Mail in an open draft is lost on the restart; the command says so.
+let newVersion = "";
+async function checkUpdate(asked = false) {
+  try {
+    newVersion = (await invoke<string | null>("update", { install: false })) ?? "";
+    renderStatus();
+    if (asked) toast(newVersion ? `Zero ${newVersion} is out  ·  ⌘K → update` : "Zero is up to date");
+  } catch (err) {
+    if (asked) toast(`update check failed: ${err}`);
+  }
+}
+async function installUpdate() {
+  if (!newVersion) return void checkUpdate(true);
+  if (!compose.hidden) return toast("send or discard your draft first");
+  toast(`downloading Zero ${newVersion}…  it restarts by itself`);
+  try { await invoke("update", { install: true }); } catch (err) { toast(`update failed: ${err}`); }
+}
+void checkUpdate();
+setInterval(() => void checkUpdate(), 864e5);
 void listen<string>("notice", (e) => toast(e.payload));
 void listen<[number, string]>("status", (e) => { statuses.set(e.payload[0], e.payload[1]); renderStatus(); });
 void start();

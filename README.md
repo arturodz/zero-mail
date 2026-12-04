@@ -1,6 +1,8 @@
 # Zero
 
-A keyboard-first mail client for getting to inbox zero. Works with Gmail and any IMAP server, several accounts at once. Tauri v2: a Rust core (IMAP sync, SQLite + full-text search, action queue, SMTP) with a small TypeScript UI.
+A minimal, terminal-flavoured, keyboard-driven mail client for getting to inbox zero. Inspired by Superhuman; fast and easy on the battery.
+
+Works with Gmail and any IMAP server, several accounts in one unified inbox. Tauri v2: a Rust core (IMAP sync, SQLite + full-text search, action queue, SMTP) with a small TypeScript UI. No framework, no telemetry, no server of ours in between: your mail goes from your provider to your disk.
 
 ```
 ███████╗███████╗██████╗  ██████╗
@@ -11,7 +13,19 @@ A keyboard-first mail client for getting to inbox zero. Works with Gmail and any
 ╚══════╝╚══════╝╚═╝  ╚═╝ ╚═════╝
 ```
 
-## Run
+## Install
+
+Download [Zero.dmg](https://github.com/arturodz/zero-mail/releases/latest/download/Zero.dmg) (macOS, Apple silicon and Intel; signed and notarized) and drag Zero to Applications. When a new release is out, Zero says so in one line of its status bar and updates when you ask (`⌘K` → *Update Zero and restart*).
+
+## Principles
+
+- **Keyboard first.** Every action has a key or a `⌘K` command. The mouse works, but you should never need it.
+- **Minimal.** One window, one font, text and colour. Each colour means one thing.
+- **Fast.** Everything on screen comes from a local database; a key press never waits on the network.
+- **Battery friendly.** One sleeping connection per account, no polling, no redraw unless something you can see changed.
+- **Inbox zero.** You sort senders, not messages; mail you never asked for waits outside the inbox until you decide.
+
+## Run from source
 
 ```sh
 npm install
@@ -39,6 +53,7 @@ Add an account with its IMAP password; for Gmail and Google Workspace that is an
 | `b` `!` | block sender (to Trash) / block and report (to Spam) |
 | `p` `n` `l` `a` | sender is important / a notification / reference / back to normal |
 | `g i` `g p` `g n` `g l` `g s` `g h` | inbox / important / notifications / reference / new senders / later |
+| `⌘K` → *go to blocked* / *go to spam* | what blocking and the spam filter caught; `a` brings a conversation back to the inbox |
 | `⌘1`…`⌘9` | show only one account (`⌘0` back to the unified inbox) |
 | `⌘⇧F` | send from the next account (in a draft) |
 
@@ -60,6 +75,18 @@ npm run test:ui     # every key flow in headless WebKit (npx playwright-core ins
 
 Every run starts from empty mailboxes and a fresh database.
 
+## Release
+
+```sh
+scripts/release.sh 0.2.0
+```
+
+Runs the tests, builds a universal app, has Apple sign and notarize it, and publishes a GitHub release with `Zero.dmg` plus the files installed copies update from (`Zero.app.tar.gz`, `latest.json`). Updates are verified against a key that never leaves the maintainer's machine.
+
 ## Not built yet
 
-AI rules for classifying mail, Gmail address-book sync (contacts currently come from your mail history), HTML composing, drafts saved across restarts, a signed release build with updates, Linux packaging.
+AI rules for classifying mail, Gmail address-book sync (contacts currently come from your mail history), HTML composing, drafts saved across restarts, Linux packaging.
+
+## License
+
+MIT
