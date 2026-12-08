@@ -151,16 +151,28 @@ await page.keyboard.press("Escape"); await page.keyboard.press("Escape");
 await page.waitForSelector("#list:not([hidden])");
 step("palette runs commands; add-account form guesses the server");
 
-// Filing a sender (n / l / p) also marks the conversation in front of you done.
-await page.keyboard.press("g"); await page.keyboard.press("g");
+// New senders: filing (n / l / p) moves the conversation to that view without archiving it.
+const lastScreen = () => page.evaluate(() => window.calls.filter((c) => c[0] === "screen").at(-1)[1]);
+await page.keyboard.press("g"); await page.keyboard.press("s");
+await page.waitForFunction(() => document.body.dataset.view === "new");
 await page.waitForSelector(".row.cursor .subject");
+const actsBeforeFiling = (await acts()).length;
 const filedRow = await cursorText();
 await page.keyboard.press("n");
 await page.waitForFunction((t) => document.querySelector(".row.cursor .subject")?.textContent !== t, filedRow);
-const lastScreen = await page.evaluate(() => window.calls.filter((c) => c[0] === "screen").at(-1)[1]);
-assert.equal(lastScreen.verdict, "notify");
-assert.deepEqual((await acts()).at(-1), ["done", [lastScreen.id]]);
-step("n files the sender and marks the conversation done");
+assert.equal((await lastScreen()).verdict, "notify");
+assert.equal((await acts()).length, actsBeforeFiling, "filing a sender must not archive");
+step("n files a new sender: the conversation leaves new senders, not archived");
+
+// e on a new sender: the sender goes to the inbox and the conversation is archived.
+await page.keyboard.press("e");
+await page.waitForFunction(() => /→ inbox, archived/.test(document.querySelector("#toast").textContent));
+const accepted = await lastScreen();
+assert.equal(accepted.verdict, "allow");
+assert.deepEqual((await acts()).at(-1), ["archive", [accepted.id]]);
+await page.keyboard.press("g"); await page.keyboard.press("i");
+await page.waitForFunction(() => document.body.dataset.view === "inbox");
+step("e on a new sender accepts them to the inbox and archives");
 
 // Signature: set from the palette, then it is in new drafts under the cursor and above the quote in replies.
 await page.keyboard.press("Meta+k"); await page.keyboard.type("signature"); await page.keyboard.press("Enter");

@@ -449,7 +449,9 @@ pub fn fingerprint(c: &Connection, account: i64) -> Result<String> {
     Ok(c.query_row(
         "SELECT COUNT(*)||'/'||TOTAL(m.seen)||'/'||TOTAL(m.flagged)||'/'||TOTAL(m.hidden)||'/'||TOTAL(m.body_text IS NOT NULL)||'/'||IFNULL(MAX(m.id),0)
                 ||'/'||(SELECT COUNT(*) FROM ops)||'/'||(SELECT COUNT(*) FROM senders)
-         FROM folders f CROSS JOIN messages m ON m.folder_id=f.id WHERE f.role='inbox' AND m.account_id=?1",
+         FROM folders f CROSS JOIN messages m ON m.folder_id=f.id WHERE f.role='inbox' AND f.account_id=?1",
+        // Filter the folder, not m.account_id: that lets SQLite walk messages_thread over every message the account has
+        // (15 s on a 400k-message Gmail, holding the write lock the UI's actions wait on).
         [account],
         |r| r.get(0),
     )?)

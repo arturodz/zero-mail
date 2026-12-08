@@ -138,18 +138,29 @@ async function screen(verdict: "allow" | "notify" | "news" | "important" | "bloc
   if (!r) return;
   try {
     const who = await invoke<string>("screen", { id: r.id, verdict });
-    // Filing a sender also finishes the conversation in front of you: sorted, read, archived, in one key.
+    // Filing a sender moves the conversation to that view, still in the inbox: sorting is not the same as being done with it.
     const filed = { notify: "notifications", news: "reference", important: "important" }[verdict as string];
-    if (filed) await act("done", [r.id], true);
+    if (view === "new" && !query) leave([r.id]); // it now belongs to another view; the backend agrees on the next refresh
     const rescued = verdict === "allow" && !query && (view === "blocked" || view === "spam"); // accepting from Trash or Spam also fetches the mail back
     if (rescued) await act("inbox", [r.id], true);
-    toast(filed ? `${who} → ${filed}, done  ·  z brings it back, a moves the sender to the inbox`
+    toast(filed ? `${who} → ${filed}`
       : rescued ? `accepted ${who}, back to the inbox  ·  z to undo`
       : verdict === "allow" ? `accepted ${who}`
       : `${verdict === "block_spam" ? "blocked and reported" : "blocked"} ${who}  ·  z to undo`);
+    return who;
   } catch (err) {
     toast(String(err));
   }
+}
+
+// Archiving a new sender's mail also answers the screening question: the sender goes to the inbox.
+async function archive() {
+  const r = rows[cursor];
+  if (view !== "new" || query || !r) return act("archive");
+  const who = await screen("allow");
+  if (!who) return;
+  await act("archive", [r.id], true);
+  toast(`${who} → inbox, archived  ·  z brings the mail back`);
 }
 
 // ---------- remind me ----------
@@ -269,7 +280,7 @@ function render() {
   const where = !compose.hidden ? "compose" : query ? "search" : view;
   document.body.dataset.view = where;
   $("mode").textContent = { important: "important", inbox: "inbox", notify: "notifications", news: "reference", new: "new senders", later: "later", blocked: "blocked", spam: "spam", search: "search", compose: "compose" }[where];
-  const keys = !compose.hidden ? `⌘↵ send|⌘⇧a attach${accounts.length > 1 ? "|⌘⇧f from" : ""}|esc discard` : (view === "new" ? "a accept|p important|n notification|l reference|b block|! block+spam"
+  const keys = !compose.hidden ? `⌘↵ send|⌘⇧a attach${accounts.length > 1 ? "|⌘⇧f from" : ""}|esc discard` : (view === "new" ? "a accept|e archive, sender → inbox|p important|n notification|l reference|b block|! block+spam"
     : view === "inbox" ? "e done|h remind me|b block|n notification|l reference|p important"
     : view === "later" ? "h change time|e done"
     : view === "blocked" ? "a unblock, back to inbox|esc inbox"
@@ -866,7 +877,7 @@ const commands: Command[] = [
   { name: "Previous conversation", keys: "k", run: () => move(-1) },
   { name: "Open conversation", keys: "Enter", run: () => void openMessage() },
   { name: "Back to list", keys: "Escape", run: back },
-  { name: "Archive", keys: "e", run: () => void act("archive") },
+  { name: "Archive (from new senders: also accepts the sender to the inbox)", keys: "e", run: () => void archive() },
   { name: "Trash", keys: "#", run: () => void act("trash") },
   { name: "Block sender and report as spam", keys: "!", run: () => void screen("block_spam") },
   { name: "Mark this message as spam (no block)", keys: "", run: () => void act("spam") },

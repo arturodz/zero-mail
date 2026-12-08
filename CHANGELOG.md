@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4
+
+- Archiving and other actions no longer freeze for seconds on large mailboxes while mail is syncing.
+- Screening a new sender as important, notification or reference moves the conversation to that view instead of archiving it.
+- `e` on a new sender accepts them to the inbox and archives the conversation.
+
 ## 0.1.3
 
 - The empty-section banner stays centred: a long status message no longer pushes the layout sideways.
