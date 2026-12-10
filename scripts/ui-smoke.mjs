@@ -81,6 +81,8 @@ await page.keyboard.press("Enter");
 await page.waitForSelector("#reader:not([hidden])");
 await subjectIs("Subject 4");
 assert.deepEqual((await acts()).at(-1), ["seen", [4]]);
+// The message frame must end above the footer, or the last lines of a long mail can never be scrolled into view.
+assert.ok(await page.evaluate(() => document.querySelector("#r-body").getBoundingClientRect().bottom <= document.querySelector("footer").getBoundingClientRect().top + 1), "message frame runs under the footer");
 const frame = page.frameLocator("#r-body");
 assert.equal((await frame.locator("#b").innerText()).trim(), "Hello link");
 assert.equal(await page.evaluate(() => window.hacked), undefined);

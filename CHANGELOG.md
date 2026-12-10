@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.5
+
+- Long messages scroll all the way to the end: the last lines no longer hide under the status bar.
+
 ## 0.1.4
 
 - Archiving and other actions no longer freeze for seconds on large mailboxes while mail is syncing.
