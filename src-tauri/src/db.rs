@@ -48,12 +48,15 @@ CREATE TABLE IF NOT EXISTS ops(
   id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
   account_id INTEGER NOT NULL, message_id INTEGER NOT NULL, folder TEXT NOT NULL, uid INTEGER NOT NULL,
   action TEXT NOT NULL,                                -- archive|done (read + archive)|trash|spam|seen|unseen|flag|unflag
-  not_before INTEGER NOT NULL, error TEXT);
+  not_before INTEGER NOT NULL, error TEXT,
+  tries INTEGER NOT NULL DEFAULT 0);                   -- attempts the server refused or the connection cut short
 CREATE INDEX IF NOT EXISTS ops_acct ON ops(account_id, not_before);
 ";
 
 /// Seconds an action stays undoable before it is sent to the server.
 pub const UNDO_WINDOW: i64 = 6;
+/// Further attempts a refused action gets, 30 s then 60 s apart, before the failure is shown.
+const RETRIES: i64 = 2;
 
 #[derive(Serialize, Clone)]
 pub struct Account {
@@ -171,8 +174,10 @@ pub fn open(path: &str) -> Result<Connection> {
             c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))?;
         }
     }
-    if c.query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='snooze'", [], |r| r.get::<_, i64>(0))? == 0 {
-        c.execute_batch("ALTER TABLE messages ADD COLUMN snooze INTEGER NOT NULL DEFAULT 0")?;
+    for (table, col) in [("messages", "snooze"), ("ops", "tries")] {
+        if c.query_row("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?", [table, col], |r| r.get::<_, i64>(0))? == 0 {
+            c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"))?;
+        }
     }
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let mut c = c;
@@ -324,6 +329,7 @@ pub fn reconcile(c: &mut Connection, folder_id: i64, live: &[(u32, bool, bool)])
     let gone = "folder_id=?1 AND uid NOT IN (SELECT uid FROM live) AND uid <= (SELECT uid_high FROM folders WHERE id=?1)";
     tx.execute(&format!("DELETE FROM fts WHERE rowid IN (SELECT {FTS_KEY} FROM messages WHERE {gone})"), [folder_id])?;
     tx.execute(&format!("DELETE FROM messages WHERE {gone}"), [folder_id])?;
+    drop_orphans(&tx)?;
     // Don't clobber flags the user just changed locally and that are still queued.
     tx.execute(
         "UPDATE messages SET seen=(SELECT seen FROM live WHERE live.uid=messages.uid), flagged=(SELECT flagged FROM live WHERE live.uid=messages.uid)
@@ -621,7 +627,7 @@ pub fn undo(c: &mut Connection) -> Result<Option<String>> {
     let tx = c.transaction()?;
     let job: Option<(i64, String, Option<String>)> = tx
         .query_row(
-            "SELECT j.id,j.label,j.sender FROM jobs j WHERE (SELECT COUNT(*) FROM ops WHERE job_id=j.id AND not_before>?1)=j.total ORDER BY j.id DESC LIMIT 1",
+            "SELECT j.id,j.label,j.sender FROM jobs j WHERE (SELECT COUNT(*) FROM ops WHERE job_id=j.id AND not_before>?1 AND tries=0)=j.total ORDER BY j.id DESC LIMIT 1",
             [now()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -658,6 +664,7 @@ fn blocked_inbox(c: &Connection, account: Option<i64>, verdict: &str) -> Result<
         .prepare(
             "SELECT m.id FROM folders f CROSS JOIN messages m ON m.folder_id=f.id
              WHERE f.role='inbox' AND m.hidden=0 AND (?1 IS NULL OR m.account_id=?1)
+               AND m.id NOT IN (SELECT message_id FROM ops WHERE error IS NOT NULL) -- a move that failed is shown, not queued again on every sync
                AND EXISTS(SELECT 1 FROM senders s WHERE s.verdict=?2 AND (s.addr=m.from_addr OR s.addr=substr(m.from_addr, instr(m.from_addr,'@'))))",
         )?
         .query_map(params![account, verdict], |r| r.get(0))?
@@ -704,11 +711,22 @@ pub fn due_ops(c: &Connection, account: i64, limit: u32) -> Result<(Vec<Op>, Opt
     Ok((ops, next.map(|n| n - t)))
 }
 
-/// Mark ops finished. Moves delete the local row; a failure un-hides it so nothing is silently lost.
+/// Queued or failed actions whose message is no longer where they found it (a later attempt moved it, or it was
+/// deleted elsewhere) have nothing left to do or report. Jobs left empty go with them.
+fn drop_orphans(c: &Connection) -> Result<()> {
+    c.execute_batch(
+        "DELETE FROM ops WHERE NOT EXISTS(SELECT 1 FROM messages m JOIN folders f ON f.id=m.folder_id WHERE m.id=ops.message_id AND m.uid=ops.uid AND f.name=ops.folder);
+         DELETE FROM jobs WHERE id NOT IN (SELECT job_id FROM ops);",
+    )?;
+    Ok(())
+}
+
+/// Mark ops finished. Moves delete the local row. A failure is tried again later (most are a dropped connection
+/// or a passing server error); once out of attempts it is recorded and the message un-hidden, so nothing is silently lost.
 pub fn finish_ops(c: &mut Connection, ops: &[Op], error: Option<&str>) -> Result<()> {
     let tx = c.transaction()?;
     for o in ops {
-        let moved = matches!(o.action.as_str(), "archive" | "done" | "trash" | "spam");
+        let moved = matches!(o.action.as_str(), "archive" | "done" | "trash" | "spam" | "inbox");
         match error {
             None => {
                 if moved {
@@ -718,14 +736,17 @@ pub fn finish_ops(c: &mut Connection, ops: &[Op], error: Option<&str>) -> Result
                 tx.execute("DELETE FROM ops WHERE id=?", [o.id])?;
             }
             Some(e) => {
-                if moved {
-                    tx.execute("UPDATE messages SET hidden=0 WHERE id=?", [o.message_id])?;
+                let again = tx.execute("UPDATE ops SET tries=tries+1, not_before=?1+30*(tries+1) WHERE id=?2 AND tries<?3", params![now(), o.id, RETRIES])?;
+                if again == 0 {
+                    if moved {
+                        tx.execute("UPDATE messages SET hidden=0 WHERE id=?", [o.message_id])?;
+                    }
+                    tx.execute("UPDATE ops SET error=? WHERE id=?", params![e, o.id])?;
                 }
-                tx.execute("UPDATE ops SET error=? WHERE id=?", params![e, o.id])?;
             }
         }
     }
-    tx.execute("DELETE FROM jobs WHERE id NOT IN (SELECT job_id FROM ops)", [])?;
+    drop_orphans(&tx)?;
     tx.commit()?;
     Ok(())
 }
@@ -840,16 +861,93 @@ mod tests {
         let mut c = db();
         let id = inbox(&c, None, "all").unwrap()[1].id;
         enqueue(&mut c, "Trashed", &[id], "trash", 0).unwrap();
-        let (ops, _) = due_ops(&c, 1, 100).unwrap();
-        finish_ops(&mut c, &ops, Some("NO")).unwrap();
+        fail(&mut c, RETRIES + 1);
         assert_eq!(inbox(&c, None, "all").unwrap().len(), 2);
         assert_eq!(jobs(&c).unwrap()[0].failed, 1);
 
+        // The message then goes away on the server (moved from another device): the failure has nothing left to report.
         let inbox_id: i64 = c.query_row("SELECT id FROM folders WHERE role='inbox'", [], |r| r.get(0)).unwrap();
         reconcile(&mut c, inbox_id, &[(2, true, false)]).unwrap();
         let rows = inbox(&c, None, "all").unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].seen);
+        assert!(jobs(&c).unwrap().is_empty());
+    }
+
+    /// Run whatever is due and have the server refuse it, `times` over, skipping the pauses between attempts.
+    fn fail(c: &mut Connection, times: i64) {
+        for _ in 0..times {
+            c.execute("UPDATE ops SET not_before=0 WHERE error IS NULL", []).unwrap();
+            let (ops, _) = due_ops(c, 1, 100).unwrap();
+            assert!(!ops.is_empty(), "nothing left to attempt");
+            finish_ops(c, &ops, Some("NO")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_refused_action_is_tried_again_before_it_is_reported() {
+        let mut c = db();
+        let id = inbox(&c, None, "all").unwrap()[1].id;
+        enqueue(&mut c, "Trashed", &[id], "trash", 0).unwrap();
+        // A passing failure (dropped connection, server hiccup): still out of the list, not an error, due again shortly, and past undoing.
+        fail(&mut c, 1);
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 1);
+        assert_eq!(jobs(&c).unwrap()[0].failed, 0);
+        let (due, next) = due_ops(&c, 1, 100).unwrap();
+        assert!(due.is_empty() && next.is_some_and(|s| s > 0));
+        assert_eq!(undo(&mut c).unwrap(), None);
+        // The next attempt works: done, nothing to report.
+        c.execute("UPDATE ops SET not_before=0", []).unwrap();
+        let (ops, _) = due_ops(&c, 1, 100).unwrap();
+        finish_ops(&mut c, &ops, None).unwrap();
+        assert!(jobs(&c).unwrap().is_empty());
+        assert_eq!(inbox(&c, None, "all").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_database_from_before_retries_gains_the_column() {
+        let path = std::env::temp_dir().join(format!("zero-test-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let old = "CREATE TABLE ops(id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, account_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                   folder TEXT NOT NULL, uid INTEGER NOT NULL, action TEXT NOT NULL, not_before INTEGER NOT NULL, error TEXT)";
+        Connection::open(&path).unwrap().execute_batch(old).unwrap();
+        let c = open(path.to_str().unwrap()).unwrap();
+        c.execute("UPDATE ops SET tries=tries+1", []).unwrap();
+        drop(c);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[test]
+    fn a_block_that_keeps_failing_is_reported_once_not_queued_forever() {
+        let mut c = db();
+        c.execute("INSERT INTO senders(addr,verdict) VALUES('bot@cold.io','block')", []).unwrap();
+        assert_eq!(apply_blocks(&mut c, 1).unwrap(), 3);
+        fail(&mut c, RETRIES + 1);
+        assert_eq!(apply_blocks(&mut c, 1).unwrap(), 0); // back in the inbox with the failure shown, not swept again every sync
+        assert_eq!(jobs(&c).unwrap().iter().map(|j| j.failed).collect::<Vec<_>>(), [3]);
+        // Dismissing the failure lets the next sync try afresh.
+        clear_job(&c, jobs(&c).unwrap()[0].id).unwrap();
+        assert_eq!(apply_blocks(&mut c, 1).unwrap(), 3);
+    }
+
+    #[test]
+    fn moving_back_to_the_inbox_finishes_or_comes_back() {
+        let mut c = db();
+        let (trash, ..) = folder(&c, 1, "Trash", "trash").unwrap();
+        insert_headers(&mut c, 1, trash, "me@x.com", &[Header { uid: 1, from_addr: "bot@cold.io".into(), thread_key: "j1".into(), message_id: "j1".into(), ..Default::default() }]).unwrap();
+        block(&mut c, "bot@cold.io", false).unwrap();
+        c.execute("DELETE FROM jobs", []).unwrap(); // only the Trash copy matters here
+        let id = inbox(&c, None, "blocked").unwrap()[0].id;
+        enqueue(&mut c, "Moved to inbox", &[id], "inbox", 0).unwrap();
+        fail(&mut c, RETRIES + 1);
+        assert_eq!(inbox(&c, None, "blocked").unwrap().len(), 1); // refused for good: visible again where it was
+        clear_job(&c, jobs(&c).unwrap()[0].id).unwrap();
+        enqueue(&mut c, "Moved to inbox", &[id], "inbox", 0).unwrap();
+        let (ops, _) = due_ops(&c, 1, 100).unwrap();
+        finish_ops(&mut c, &ops, None).unwrap();
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM messages WHERE id=?", [id], |r| r.get::<_, i64>(0)).unwrap(), 0); // it left Trash
     }
 
     #[test]

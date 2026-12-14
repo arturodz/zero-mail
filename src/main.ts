@@ -1051,6 +1051,7 @@ async function checkUpdate(asked = false) {
 async function installUpdate() {
   if (!newVersion) return void checkUpdate(true);
   if (!compose.hidden) return toast("send or discard your draft first");
+  if (outgoing) return toast("still sending  ·  try again in a moment"); // the restart would drop a send that has not left yet
   toast(`downloading Zero ${newVersion}…  it restarts by itself`);
   try { await invoke("update", { install: true }); } catch (err) { toast(`update failed: ${err}`); }
 }

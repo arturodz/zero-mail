@@ -55,6 +55,11 @@ pub fn password(email: &str) -> Result<String> {
 pub async fn connect(host: &str, port: u16, user: &str, pass: &str) -> Result<Session> {
     let fut = async {
         let tcp = TcpStream::connect((host, port)).await?;
+        // A server that vanished (sleep, a change of network) sends nothing, and a read would wait for it forever with
+        // every queued action stuck behind it. The kernel probes a silent connection and fails it within ~90 s.
+        // ponytail: fixed timings; lengthen the first if the probes ever show up in battery use.
+        let probe = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(10)).with_retries(3);
+        socket2::SockRef::from(&tcp).set_tcp_keepalive(&probe)?;
         #[cfg(not(test))]
         let tcp = tokio_native_tls::TlsConnector::from(tokio_native_tls::native_tls::TlsConnector::new()?).connect(host, tcp).await?;
         let mut client = async_imap::Client::new(tcp);
@@ -105,13 +110,16 @@ impl Hub {
         tauri::async_runtime::spawn(async move {
             let mut backoff = 5;
             loop {
+                let began = std::time::Instant::now();
                 if let Err(e) = hub.session(&account, &w).await {
+                    // A session that had been working is a fresh outage (waking from sleep, mostly): reconnect promptly.
+                    if began.elapsed() > Duration::from_secs(120) {
+                        backoff = 5;
+                    }
                     hub.status(&account, &format!("Offline: {e}"));
                     // Retry on a wake (user action) or after a growing pause — never a tight loop.
                     let _ = timeout(Duration::from_secs(backoff), w.notify.notified()).await;
                     backoff = (backoff * 2).min(300);
-                } else {
-                    backoff = 5;
                 }
             }
         });
@@ -385,7 +393,7 @@ impl Hub {
                 let err = res.as_ref().err().map(|e| e.to_string());
                 self.db(|c| db::finish_ops(c, batch, err.as_deref()))?;
                 self.changed();
-                // A server "NO" is recorded on the job and we move on; a dead connection must reconnect.
+                // Either way the batch is due again shortly (db::finish_ops). After a server "NO" we move on; a dead connection must reconnect.
                 if let Err(e) = res {
                     if e.downcast_ref::<async_imap::error::Error>().is_some_and(|e| !matches!(e, async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_))) {
                         return Err(e);

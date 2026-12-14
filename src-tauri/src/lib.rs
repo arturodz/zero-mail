@@ -141,10 +141,14 @@ async fn send_mail(hub: State<'_, Arc<Hub>>, account: i64, to: String, cc: Strin
     // Gmail and Zoho file sent mail themselves; other servers need the copy put in Sent. The mail is already out, so a failure here is not an error to the sender.
     if !a.host.ends_with("gmail.com") && !a.host.contains(".zoho.") {
         if let Ok(Some(sent)) = hub.read(|c| db::folder_by_role(c, a.id, "sent")) {
-            if let Ok(mut s) = sync::connect(&a.host, a.port, &a.username, &password).await {
-                let _ = s.append(&sent, Some("(\\Seen)"), None, &raw).await;
-                let _ = s.logout().await;
-            }
+            // Bounded like the send itself: a stall here must not leave "sending…" up for mail that has already left.
+            let file = async {
+                if let Ok(mut s) = sync::connect(&a.host, a.port, &a.username, &password).await {
+                    let _ = s.append(&sent, Some("(\\Seen)"), None, &raw).await;
+                    let _ = s.logout().await;
+                }
+            };
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60 + raw.len() as u64 / send::SLOWEST_UPLOAD), file).await;
         }
     }
     hub.wake(a.id);

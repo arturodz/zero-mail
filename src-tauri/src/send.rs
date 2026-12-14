@@ -5,6 +5,7 @@ use lettre::message::header::ContentType;
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use std::time::Duration;
 
 pub struct Draft {
     pub to: String,
@@ -103,8 +104,22 @@ pub async fn send(a: &Account, password: &str, d: Draft) -> Result<Vec<u8>> {
     let (host, starttls) = smtp_for(&a.host);
     let builder = if starttls { AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host) } else { AsyncSmtpTransport::<Tokio1Executor>::relay(&host) };
     let transport = builder.with_context(|| format!("cannot reach {host}"))?.credentials(Credentials::new(a.username.clone(), password.to_string())).build();
-    transport.send(message.clone()).await.with_context(|| format!("{host} did not accept the message"))?;
-    Ok(message.formatted())
+    let raw = message.formatted();
+    // ponytail: one allowance for the whole send, a minute plus time for the upload at 20 KB/s or better.
+    // Lower SLOWEST_UPLOAD if big attachments time out on a slow link.
+    deliver(&transport, message, Duration::from_secs(60 + raw.len() as u64 / SLOWEST_UPLOAD), &host).await?;
+    Ok(raw)
+}
+
+/// Bytes per second the slowest connection worth waiting for uploads at.
+pub const SLOWEST_UPLOAD: u64 = 20_000;
+
+/// lettre's async transport only times out the TCP connect: a network that stalls afterwards (TLS handshake,
+/// login, the upload) would leave the send waiting forever, so the whole exchange gets a limit here.
+async fn deliver(transport: &AsyncSmtpTransport<Tokio1Executor>, message: Message, limit: Duration, host: &str) -> Result<()> {
+    let sent = tokio::time::timeout(limit, transport.send(message)).await;
+    sent.map_err(|_| anyhow!("{host} stopped responding. Look in Sent before sending again: it may have gone out"))?.with_context(|| format!("{host} did not accept the message"))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -133,6 +148,24 @@ mod tests {
         assert_eq!(m.body_text(0).unwrap().replace("\r\n", "\n"), "sí, mañana\n> ¿café?"); // mail lines end in CRLF on the wire
         let file = m.attachments().next().unwrap();
         assert_eq!((file.attachment_name(), file.contents()), (Some("notas año.pdf"), &b"%PDF-1.4 data"[..]));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_goes_quiet_ends_the_send() {
+        // Accepts the connection and then says nothing, like a network that stalls mid-send.
+        let quiet = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = quiet.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((s, _)) = quiet.accept().await {
+                held.push(s);
+            }
+        });
+        let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").port(port).build();
+        let message = build(&account(), draft()).unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(5), deliver(&transport, message, Duration::from_millis(300), "smtp.x.com")).await;
+        let err = sent.expect("the send never gave up").unwrap_err().to_string();
+        assert!(err.contains("stopped responding"), "{err}");
     }
 
     #[test]

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.6
+
+- Sending can no longer hang on "sending…": if the mail server stops responding, the send gives up and the draft comes back.
+- An action that fails (a dropped connection, a passing server error) is tried again by itself before anything is reported.
+- "1 failed" no longer lingers for a message that has since been moved or deleted.
+- Actions no longer wait behind a connection that died while the Mac slept; the app notices and reconnects.
+- Moving a message back to the inbox no longer loses sight of it when the server refuses.
+
 ## 0.1.5
 
 - Long messages scroll all the way to the end: the last lines no longer hide under the status bar.
