@@ -540,13 +540,13 @@ function renderStatus() {
 }
 
 let toastTimer = 0;
-function toast(text: string) {
+function toast(text: string, stay = false) {
   const line = $("toast").parentElement!;
   $("toast").textContent = text;
   line.classList.remove("tight");
   line.classList.toggle("tight", line.scrollWidth > line.clientWidth); // no room for both: the message wins over the key hints
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $("toast").textContent = ""; line.classList.remove("tight"); }, 6000);
+  if (!stay) toastTimer = setTimeout(() => { $("toast").textContent = ""; line.classList.remove("tight"); }, 6000);
 }
 
 function showSetup() {
@@ -738,7 +738,7 @@ async function sendDraft() {
     toast("sent");
   } catch (err) {
     restoreDraft(d);
-    toast(`not sent: ${err}`);
+    toast(`not sent: ${err}`, true); // stays until the next message: the reason is what you need to fix the draft
   } finally {
     outgoing--;
     renderStatus();

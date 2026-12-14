@@ -30,7 +30,25 @@ pub fn smtp_for(imap_host: &str) -> (String, bool) {
 
 /// "a@x.com, Ana <ana@y.org>" -> mailboxes. Every address must parse: a typo should stop the send, not drop a recipient.
 fn mailboxes(list: &str) -> Result<Vec<Mailbox>> {
-    list.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.parse::<Mailbox>().map_err(|_| anyhow!("\"{s}\" is not a valid address"))).collect()
+    // A comma inside quotes belongs to a name ("Díaz, Arturo" <a@x.com>), not between two recipients.
+    let mut quoted = false;
+    list.split(|ch| {
+        quoted ^= ch == '"';
+        !quoted && (ch == ',' || ch == ';')
+    })
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(mailbox)
+    .collect()
+}
+
+/// Only the address is held to the rules. Whatever stands in front of <address> is the name as written:
+/// people's names carry brackets, colons and even addresses, and lettre quotes them on the way out.
+fn mailbox(s: &str) -> Result<Mailbox> {
+    let (name, addr) = s.strip_suffix('>').and_then(|x| x.rsplit_once('<')).unwrap_or(("", s));
+    let name = name.trim().trim_matches('"').trim();
+    let addr = addr.trim().parse().map_err(|_| anyhow!("\"{s}\" is not a valid address"))?;
+    Ok(Mailbox::new((!name.is_empty()).then(|| name.to_string()), addr))
 }
 
 fn content_type(name: &str) -> ContentType {
@@ -133,6 +151,25 @@ mod tests {
         assert_eq!(m.body_text(0).unwrap().replace("\r\n", "\n"), "sí, mañana\n> ¿café?"); // mail lines end in CRLF on the wire
         let file = m.attachments().next().unwrap();
         assert_eq!((file.attachment_name(), file.contents()), (Some("notas año.pdf"), &b"%PDF-1.4 data"[..]));
+    }
+
+    // Replying fills in the sender's name as they wrote it; punctuation in it must not stop the send.
+    #[test]
+    fn any_name_is_accepted_in_front_of_an_address() {
+        for (typed, name, addr) in [
+            ("Ana (Acme) <a@x.com>", Some("Ana (Acme)"), "a@x.com"),
+            ("john@x.com <john@x.com>", Some("john@x.com"), "john@x.com"),
+            ("Team: Sales [EU] <a@x.com>", Some("Team: Sales [EU]"), "a@x.com"),
+            ("\"Díaz, Arturo\" <a@x.com>", Some("Díaz, Arturo"), "a@x.com"),
+            ("<a@x.com>", None, "a@x.com"),
+        ] {
+            let mut d = draft();
+            d.to = format!("{typed}, b@z.io");
+            let raw = build(&account(), d).unwrap_or_else(|e| panic!("{typed}: {e}")).formatted();
+            let m = MessageParser::default().parse(&raw).unwrap();
+            let to: Vec<_> = m.to().unwrap().iter().map(|a| (a.name.as_deref(), a.address.as_deref())).collect();
+            assert_eq!(to, [(name, Some(addr)), (None, Some("b@z.io"))], "{typed}");
+        }
     }
 
     #[test]

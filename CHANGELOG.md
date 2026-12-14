@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.6
+
+- Replies no longer fail with "is not a valid address" when the other person's name has brackets, a colon or an address in it (`Ana (Acme)`, `john@x.com`).
+- When a message cannot be sent, the reason stays on screen until the next message instead of vanishing after six seconds.
+
 ## 0.1.5
 
 - Long messages scroll all the way to the end: the last lines no longer hide under the status bar.
